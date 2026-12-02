@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimum the UI needs: core events and window, plus open dialogs. No filesystem plugin.",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:allow-open"]
+}
