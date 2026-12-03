@@ -20,12 +20,18 @@ const rule: PresetRule = {
 describe("settings", () => {
   it("round-trips through JSON", () => {
     const s: Settings = {
-      ...DEFAULT_SETTINGS, theme: "dark", density: "comfortable", columns: ["title", "cover", "fileName"],
+      ...DEFAULT_SETTINGS, theme: "dark", rowHeight: 48, columns: ["title", "cover", "fileName"],
       widths: { title: 300, cover: 40 }, sort: { column: "album", dir: "desc" }, lastFolder: "/Music",
       safeMode: true, coverMaxDim: 800, coverQuality: 70, portableWarnings: false, cleanupPhrases: ["Live"],
       presets: [{ name: "Tidy", rule }],
     };
     expect(parseSettings(JSON.parse(JSON.stringify(s)))).toEqual(s);
+  });
+  it("clamps the row height and maps the old density setting to its height", () => {
+    expect(parseSettings({ rowHeight: 500 }).rowHeight).toBe(96);
+    expect(parseSettings({ rowHeight: 1 }).rowHeight).toBe(22);
+    expect(parseSettings({ density: "comfortable" }).rowHeight).toBe(32);
+    expect(parseSettings({ density: "compact" }).rowHeight).toBe(26);
   });
   it("falls back to defaults for a missing or corrupt file", () => {
     expect(parseSettings(null)).toEqual(DEFAULT_SETTINGS);
@@ -34,12 +40,12 @@ describe("settings", () => {
   });
   it("replaces each invalid value with its default and keeps the valid ones", () => {
     const s = parseSettings({
-      theme: "neon", density: 3, columns: ["title", "nope", "title", 7], widths: { title: 1e9, cover: -5, bogus: 10, album: "x" },
+      theme: "neon", rowHeight: "tall", columns: ["title", "nope", "title", 7], widths: { title: 1e9, cover: -5, bogus: 10, album: "x" },
       sort: { column: "title", dir: "sideways" }, lastFolder: 5, safeMode: "yes", coverMaxDim: 99999, coverQuality: 85,
       cleanupPhrases: ["Live", "", 3], presets: [{ name: " A ", rule }, { name: "A", rule }, { name: "", rule }, { name: "B" }, "x"],
     });
     expect(s.theme).toBe("system");
-    expect(s.density).toBe("compact");
+    expect(s.rowHeight).toBe(26);
     expect(s.columns).toEqual(["title"]);
     expect(s.widths).toEqual({ title: 2000, cover: 24 });
     expect(s.sort).toBeNull();

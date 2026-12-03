@@ -407,7 +407,7 @@ fn size(dir: &TempDir, name: &str) -> u64 {
 
 /// The new names a preview shows, as the panel sends them to Apply.
 fn expected(session: &Mutex<Session>, r: &Rule, ids: &[u64]) -> HashMap<u64, String> {
-    let p = rename::preview(session, r, ids, &|| true).unwrap();
+    let p = rename::preview(session, r, ids, &Default::default(), &|| true).unwrap();
     p.rows
         .into_iter()
         .filter(|row| row.new != row.old)
@@ -422,7 +422,7 @@ fn apply_ids(
     log: &WriteLog,
 ) -> Result<attag_lib::model::TaskSummary, attag_lib::error::AppError> {
     let want = expected(session, r, ids);
-    rename::apply(session, r, ids, &want, log, |_| {})
+    rename::apply(session, r, ids, &Default::default(), &want, log, |_| {})
 }
 
 fn apply(session: &Mutex<Session>, r: &Rule, tracks: &[Track]) -> attag_lib::model::TaskSummary {
@@ -445,12 +445,18 @@ fn plain_rename_matches_preview_and_undoes() {
     let before = listing(&dir);
     let r = rule(Target::FileName, Mode::RemoveMatch, " (Official Video)", "");
     let ids: Vec<u64> = tracks.iter().map(|t| t.id).collect();
-    let p = rename::preview(&session, &r, &ids, &|| true).unwrap();
+    let p = rename::preview(&session, &r, &ids, &Default::default(), &|| true).unwrap();
     let mut events = Vec::new();
     let want = expected(&session, &r, &ids);
-    let summary = rename::apply(&session, &r, &ids, &want, &WriteLog::disabled(), |e| {
-        events.push(e)
-    })
+    let summary = rename::apply(
+        &session,
+        &r,
+        &ids,
+        &Default::default(),
+        &want,
+        &WriteLog::disabled(),
+        |e| events.push(e),
+    )
     .unwrap();
     assert_eq!((summary.succeeded, summary.failed), (2, 0));
     let mut want: Vec<String> = p.rows.iter().map(|r| r.new.clone()).collect();
@@ -566,7 +572,7 @@ fn target_appearing_after_the_preview_is_never_overwritten() {
     let r = rule(Target::FileName, Mode::ReplaceRegex, "^(.)$", "${1}2");
     let ids: Vec<u64> = tracks.iter().map(|t| t.id).collect();
     assert_eq!(
-        rename::preview(&session, &r, &ids, &|| true)
+        rename::preview(&session, &r, &ids, &Default::default(), &|| true)
             .unwrap()
             .conflicts,
         0
@@ -574,7 +580,18 @@ fn target_appearing_after_the_preview_is_never_overwritten() {
     let want = expected(&session, &r, &ids);
     std::fs::write(dir.path().join("a2.mp3"), b"intruder").unwrap();
     // Apply recomputes and refuses.
-    assert!(rename::apply(&session, &r, &ids, &want, &WriteLog::disabled(), |_| {}).is_err());
+    assert!(
+        rename::apply(
+            &session,
+            &r,
+            &ids,
+            &Default::default(),
+            &want,
+            &WriteLog::disabled(),
+            |_| {}
+        )
+        .is_err()
+    );
     // The renamer itself re-checks before each rename (the race after the recompute).
     let out = rename::rename_all(
         &WriteLog::disabled(),
@@ -765,7 +782,18 @@ fn apply_refuses_when_the_duplicate_fix_would_pick_other_names() {
     let want = expected(&session, &r, &ids);
     assert_eq!(want.values().filter(|n| *n == "x (2).mp3").count(), 1);
     std::fs::write(dir.path().join("x (2).mp3"), b"new").unwrap();
-    assert!(rename::apply(&session, &r, &ids, &want, &WriteLog::disabled(), |_| {}).is_err());
+    assert!(
+        rename::apply(
+            &session,
+            &r,
+            &ids,
+            &Default::default(),
+            &want,
+            &WriteLog::disabled(),
+            |_| {}
+        )
+        .is_err()
+    );
     assert_eq!(listing(&dir), ["a.mp3", "b.mp3", "x (2).mp3"]);
 }
 
@@ -916,7 +944,16 @@ fn apply_refused_for_changed_names_says_so() {
     let r = rule(Target::FileName, Mode::ReplaceText, "a", "b");
     let ids: Vec<u64> = tracks.iter().map(|t| t.id).collect();
     let wrong: HashMap<u64, String> = [(tracks[0].id, "c.mp3".to_string())].into();
-    let e = rename::apply(&session, &r, &ids, &wrong, &WriteLog::disabled(), |_| {}).unwrap_err();
+    let e = rename::apply(
+        &session,
+        &r,
+        &ids,
+        &Default::default(),
+        &wrong,
+        &WriteLog::disabled(),
+        |_| {},
+    )
+    .unwrap_err();
     assert!(
         matches!(e, attag_lib::error::AppError::PreviewOutdated),
         "{e:?}"
@@ -987,4 +1024,37 @@ fn changed_names_are_written_composed() {
     );
     assert_eq!(p.rows[1].new, "Caf\u{e9}.mp3");
     assert_eq!(kinds(&p.rows[1].conflicts), ["Duplicate"]);
+}
+
+#[test]
+fn preview_and_apply_read_unsaved_edits() {
+    use attag_lib::model::FieldEdit;
+    let (dir, session, tracks) = setup(&[("sample.mp3", "a.mp3")]);
+    let id = tracks[0].id;
+    let edits: rename::Edits =
+        HashMap::from([(id, vec![FieldEdit::Title(Some("Edited Song".into()))])]);
+    // A tag rule starts from the unsaved title, not the one on disk.
+    let r = rule(Target::Title, Mode::ReplaceText, "Edited", "New");
+    let p = rename::preview(&session, &r, &[id], &edits, &|| true).unwrap();
+    assert_eq!(
+        (p.rows[0].old.as_str(), p.rows[0].new.as_str()),
+        ("Edited Song", "New Song")
+    );
+    // A pattern names the file from the unsaved title, and Apply agrees with that preview.
+    let mut r = rule(Target::FileName, Mode::Pattern, "{title}", "");
+    r.find = "{title}".into();
+    let p = rename::preview(&session, &r, &[id], &edits, &|| true).unwrap();
+    assert_eq!(p.rows[0].new, "Edited Song.mp3");
+    let want = HashMap::from([(id, p.rows[0].new.clone())]);
+    rename::apply(
+        &session,
+        &r,
+        &[id],
+        &edits,
+        &want,
+        &WriteLog::disabled(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(listing(&dir), vec!["Edited Song.mp3".to_string()]);
 }

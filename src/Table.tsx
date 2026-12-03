@@ -5,6 +5,7 @@ import { COLUMNS, type Column, type ColumnId } from "./lib/columns";
 import { visibleRange } from "./lib/virtual";
 import type { Track } from "./types";
 import { coverUrl } from "./CoverPanel";
+import { diff } from "./lib/diff";
 
 const HEADER_H = 30;
 /** Pointer travel before a press on a header becomes a column drag instead of a sort click. */
@@ -21,9 +22,12 @@ export function Table() {
   const [scrolling, setScrolling] = createSignal(false);
   let scrollTimer: ReturnType<typeof setTimeout> | undefined;
   const loaded = new Set<string>();
-  const rowH = () => (app.density() === "comfortable" ? 32 : 26);
+  const rowH = () => app.rowHeight();
+  const thumbPx = () => rowH() - 6;
   // Widths live in CSS variables on the root so resizing never re-renders rows.
-  const width = (id: ColumnId) => app.widths()[id] ?? COLUMNS.find((c) => c.id === id)!.width;
+  // The cover column is never narrower than its thumbnail.
+  const width = (id: ColumnId) =>
+    Math.max(app.widths()[id] ?? COLUMNS.find((c) => c.id === id)!.width, id === "cover" ? thumbPx() + 8 : 0);
   createEffect(
     () => COLUMNS.map((c) => width(c.id)),
     (ws) => {
@@ -33,6 +37,20 @@ export function Table() {
   // Column being dragged to a new place, and where it would land (x of the gap, in header coordinates).
   const [drag, setDrag] = createSignal<{ id: ColumnId; x: number } | null>(null);
   let header!: HTMLDivElement;
+
+  // While Power Rename is open, its target column is scrolled into view, so the preview in its cells can be seen.
+  const renameColumn = createMemo(() => app.renameView()?.column);
+  createEffect(
+    () => renameColumn(),
+    (id) => {
+      const cell = id && header.querySelector<HTMLElement>(`[data-col="${id}"]`);
+      if (!cell) return;
+      const left = cell.offsetLeft;
+      const right = left + cell.offsetWidth;
+      if (left < scroller.scrollLeft) scroller.scrollLeft = left;
+      else if (right > scroller.scrollLeft + scroller.clientWidth) scroller.scrollLeft = Math.min(left, right - scroller.clientWidth);
+    },
+  );
 
   const range = createMemo(() =>
     visibleRange(scrollTop(), viewportH() - HEADER_H, rowH(), app.view().length, OVERSCAN),
@@ -186,7 +204,7 @@ export function Table() {
       onPointerDown={(e) => pressHeader(e, props.column)}
       onKeyDown={(e) => headerKey(e, props.column)}
     >
-      <span class="truncate">{props.column.icon ? "" : props.column.label}</span>
+      <span class="truncate">{props.column.id === "cover" ? "" : props.column.label}</span>
       <Show when={app.sort()?.column.id === props.column.id}>
         <span class="text-[9px] text-primary">{app.sort()?.dir === "asc" ? "▲" : "▼"}</span>
       </Show>
@@ -277,11 +295,35 @@ export function Table() {
     );
   };
 
+  const zoom = () => Math.max(1.5, 160 / thumbPx());
+  // The smallest served size that is sharp at 2x: 48 px (the default row) or 192 px; 320 px only for the zoom.
+  const rowThumbSize = () => (thumbPx() * 2 <= 48 ? "" : thumbPx() * 2 <= 192 ? "/192" : "/320");
   const Thumb = (props: { id: number; hash: string }) => {
-    const url = () => coverUrl(`thumb/${props.id}/${props.hash}`);
+    const url = () => coverUrl(`thumb/${props.id}/${props.hash}${rowThumbSize()}`);
+    // The 320 px picture is requested only while the pointer is on the thumbnail.
+    const [hovered, setHovered] = createSignal(false);
+    let hoverTimer: ReturnType<typeof setTimeout> | undefined;
+    onSettled(() => () => clearTimeout(hoverTimer));
     return (
       <button
-        class="size-5 overflow-hidden rounded-[3px] bg-muted outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+        // Hovering zooms the thumbnail to about 160 px; the row rises above its neighbours so they do not cover it.
+        class="relative origin-left overflow-hidden rounded-[3px] bg-muted outline-none transition-transform hover:z-30 hover:scale-(--zoom) hover:shadow-lg hover:delay-150 focus-visible:ring-2 focus-visible:ring-primary/60"
+        style={{ width: `${thumbPx()}px`, height: `${thumbPx()}px`, "--zoom": String(zoom()) }}
+        onPointerEnter={(e) => {
+          // Grow away from the header and the bottom edge, which would clip or cover the zoomed cover.
+          const b = e.currentTarget.getBoundingClientRect();
+          const s = scroller.getBoundingClientRect();
+          const grow = (b.height * zoom() - b.height) / 2;
+          e.currentTarget.style.transformOrigin =
+            b.top - grow < s.top + HEADER_H ? "top left" : b.bottom + grow > s.bottom ? "bottom left" : "left";
+          // Same delay as the zoom, and not while scrolling, so sweeping the column requests no large pictures.
+          clearTimeout(hoverTimer);
+          hoverTimer = setTimeout(() => setHovered(!scrolling()), 150);
+        }}
+        onPointerLeave={() => {
+          clearTimeout(hoverTimer);
+          setHovered(false);
+        }}
         aria-label="Show cover"
         title={`Show cover (${navigator.userAgent.includes("Mac") ? "⇧" : "Shift+"}Enter)`}
         // Kept out of the Tab order: Shift+Enter on the grid opens the cursor row's cover.
@@ -298,6 +340,10 @@ export function Table() {
           class="size-full object-cover"
           onLoad={(e) => void loaded.add(e.currentTarget.getAttribute("src") ?? "")}
         />
+        <Show when={hovered() && rowThumbSize() !== "/320"}>
+          {/* Covers the small picture once loaded; until then the small one shows through. */}
+          <img src={coverUrl(`thumb/${props.id}/${props.hash}/320`)} alt="" draggable={false} class="absolute inset-0 size-full object-cover" />
+        </Show>
       </button>
     );
   };
@@ -313,38 +359,45 @@ export function Table() {
       return !!e && e.id === props.track.id && e.column === props.column.id;
     };
     const active = () => app.cursor() === props.track.id && app.activeColumn() === props.column.id;
+    // Power Rename's result for this cell, while the panel is open and the row is in its scope.
+    const renamed = createMemo(() => {
+      const v = app.renameView();
+      const c = v?.column === props.column.id ? v.rows.get(props.track.id) : undefined;
+      return c && (c.new !== c.old || c.problem) ? c : undefined;
+    });
     return (
     <div
       role="gridcell"
       aria-readonly={props.column.field ? "false" : "true"}
       class={[
-        // Icon columns have no padding: a 20 px thumbnail in a 28 px column would be clipped.
+        // Icon columns have no padding and do not clip, so the thumbnail fits and can zoom out of its cell.
         props.column.icon ? "shrink-0" : "shrink-0 px-2",
-        isEditing() ? "h-full overflow-visible px-0.5 py-0.5" : "truncate",
+        isEditing() ? "h-full overflow-visible px-0.5 py-0.5" : props.column.icon ? "" : "truncate",
         {
           "text-right tabular-nums": props.column.numeric && !isEditing(),
           "flex items-center justify-center": props.column.icon,
           "bg-warning/15 text-foreground": edited() && !isEditing(),
           "outline outline-1 -outline-offset-1 outline-primary/70": active() && !isEditing(),
+          "bg-destructive/15": !!renamed()?.conflict,
+          "shadow-[inset_0_-2px_0_var(--color-warning)]": !!renamed()?.problem && !renamed()?.conflict,
         },
       ]}
       style={{ width: `var(--w-${props.column.id})` }}
-      title={edited() ? "Unsaved edit" : undefined}
+      title={[renamed()?.problem, edited() && "Unsaved edit"].filter(Boolean).join("\n") || undefined}
       onClick={() => app.setActiveColumn(props.column.id)}
       onDblClick={() => props.column.field && app.startEdit(props.track.id, props.column.id)}
     >
       <Show when={!isEditing()} fallback={<Editor column={props.column} track={props.track} />}>
-      <Show when={props.column.icon} fallback={text()}>
+      <Show when={props.column.icon} fallback={<Show when={renamed()} fallback={text()}>{(c) => <RenameDiff old={c().old} new={c().new} />}</Show>}>
         <Show when={props.column.id === "cover"}>
           <Show when={props.track.cover_hash}>{(h) => <Thumb id={props.track.id} hash={h()} />}</Show>
         </Show>
         <Show when={props.column.id === "tags" && props.track.other_tags.length > 0}>
           <span
-            title={`Tag types: ${[props.track.tag_type ?? "none", ...props.track.other_tags].join(", ")}`}
-            aria-label="Several tag types"
-            class="rounded-full border px-1.5 text-[10px] leading-4 text-warning"
+            title={`This file also has ${props.track.other_tags.join(", ")}. Attag edits only its ${props.track.tag_type ?? "main"} tag, so players that read the other one may still show the old values.`}
+            class="truncate rounded-full border px-1.5 text-[10px] leading-4 text-warning"
           >
-            +{props.track.other_tags.length}
+            {props.track.other_tags.join(" ")}
           </span>
         </Show>
       </Show>
@@ -379,7 +432,7 @@ export function Table() {
           ref={header}
           role="row"
           aria-rowindex={1}
-          class="sticky top-0 z-10 flex w-max min-w-full border-b bg-card text-xs text-muted-foreground"
+          class="sticky top-0 z-30 flex w-max min-w-full border-b bg-card text-xs text-muted-foreground"
           style={{ height: `${HEADER_H}px` }}
         >
           <For each={app.columns()}>{(c) => <HeaderCell column={c} />}</For>
@@ -400,6 +453,8 @@ export function Table() {
                   "absolute left-0 flex w-max min-w-full items-center border-b border-border/40",
                   // The editing row sits above the rows after it, so the validation message is not covered.
                   { "text-destructive": !!app.rowErrors[t().id], "z-10": app.editing()?.id === t().id },
+                  // A row whose thumbnail is hovered paints above the other rows, so the zoomed cover is not covered.
+                  "has-[button:hover]:z-20",
                   app.selection().ids.has(t().id) ? "bg-primary/20" : app.rowErrors[t().id] ? "bg-destructive/10" : "hover:bg-accent",
                   app.cursor() === t().id
                     ? "shadow-[inset_2px_0_0_var(--color-primary)]"
@@ -420,5 +475,25 @@ export function Table() {
         </Show>
       </div>
     </div>
+  );
+}
+
+/** The text a rename removes, struck through in red, and the text it adds, in green. */
+function RenameDiff(props: { old: string; new: string }) {
+  const d = createMemo(() => diff(props.old, props.new));
+  return (
+    <>
+      {d().prefix}
+      <Show when={d().removed}>
+        <span class="sr-only"> removed: </span>
+        <span class="text-destructive line-through">{d().removed}</span>
+      </Show>
+      <Show when={d().added}>
+        <span class="sr-only"> added: </span>
+        {/* No tints: on a selected row, coloured text on a tint falls below 4.5:1. */}
+        <span class="font-medium text-success">{d().added}</span>
+      </Show>
+      {d().suffix}
+    </>
   );
 }

@@ -28,7 +28,7 @@ let settingsFile: unknown = null;
 const failCmds = new Set<string>();
 let historyList: unknown[] = [];
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: async () => null, confirm: async () => confirmAnswer }));
-globalThis.requestAnimationFrame = ((f: FrameRequestCallback) => setTimeout(() => f(0), 0)) as typeof requestAnimationFrame;
+globalThis.requestAnimationFrame = ((f: FrameRequestCallback) => setTimeout(() => f(0), 0)) as unknown as typeof requestAnimationFrame;
 globalThis.cancelAnimationFrame = ((id: number) => clearTimeout(id)) as typeof cancelAnimationFrame;
 
 const { createAppState } = await import("./state");
@@ -183,6 +183,26 @@ describe("editing", () => {
     expect(app.unsaved()).toBe(0);
   });
 
+  it("editsOf lists the pending edits of the given rows only, as plain objects", async () => {
+    const app = await withRows(3);
+    app.edit([1], { title: "A" });
+    app.edit([3], { genres: ["G"] });
+    flush();
+    expect(app.editsOf([1, 2])).toEqual([{ id: 1, edits: [{ field: "title", value: "A" }] }]);
+    expect(app.editsOf(null)).toHaveLength(2);
+  });
+
+  it("editRows sets each row's own fields as one undo step", async () => {
+    const app = await withRows(2);
+    app.editRows(new Map([[1, { track_no: 1, title: "A" }], [2, { track_no: 2 }]]));
+    flush();
+    expect(app.pending[1]).toEqual({ track_no: 1, title: "A" });
+    expect(app.pending[2]).toEqual({ track_no: 2 });
+    app.undo();
+    flush();
+    expect(app.unsaved()).toBe(0);
+  });
+
   it("save sends only pending fields, clears saved rows and keeps failed ones marked", async () => {
     const app = await withRows(2);
     app.edit([1, 2], { title: "T" });
@@ -297,7 +317,7 @@ describe("rename results", () => {
     trim: false, collapse_spaces: false, case: "none", dedupe: false, portable_warnings: true,
   } as const;
   async function rename(app: Awaited<ReturnType<typeof withRows>>, result: object) {
-    const done = app.renameFiles(rule, [1, 2], { 1: "x.mp3" });
+    const done = app.renameFiles(rule, [1, 2], [{ id: 2, edits: [{ field: "title", value: "T" }] }], { 1: "x.mp3" });
     channel!({ kind: "batch", results: [result as never], done: 1 });
     channel!({ kind: "finished", summary: { succeeded: 0, failed: 0, cancelled: false } });
     reply!.resolve({ succeeded: 0, failed: 0, cancelled: false });
@@ -308,7 +328,7 @@ describe("rename results", () => {
     const app = await withRows(2);
     await rename(app, { id: 1, track: track(1), error: { kind: "Rename", message: "nope" } });
     expect(app.rowErrors[1]?.kind).toBe("Rename");
-    expect(calls.find((c) => c.cmd === "rename_apply")?.args).toMatchObject({ expected: { 1: "x.mp3" } });
+    expect(calls.find((c) => c.cmd === "rename_apply")?.args).toMatchObject({ edits: [{ id: 2, edits: [{ field: "title", value: "T" }] }], expected: { 1: "x.mp3" } });
     await rename(app, { id: 1, track: { ...track(1), file_name: "x.mp3" }, error: null });
     expect(app.rowErrors[1]).toBeUndefined();
     expect(app.byId().get(1)?.file_name).toBe("x.mp3");
@@ -376,7 +396,7 @@ describe("settings", () => {
     const first = setup();
     await first.settingsLoaded;
     first.setTheme("dark");
-    first.setDensity("comfortable");
+    first.setRowHeight(48);
     first.moveColumn("title", 0);
     first.toggleColumn("genre");
     first.setColumnWidth("title", 333);
@@ -392,7 +412,7 @@ describe("settings", () => {
     await next.settingsLoaded;
     flush();
     expect(next.theme()).toBe("dark");
-    expect(next.density()).toBe("comfortable");
+    expect(next.rowHeight()).toBe(48);
     expect(next.columnIds()).toEqual(first.columnIds());
     expect(next.columnIds()[0]).toBe("title");
     expect(next.columnIds()).toContain("genre");
@@ -402,17 +422,17 @@ describe("settings", () => {
     expect(next.presets().map((p) => p.name)).toEqual(["Tidy"]);
   });
   it("a setting changed and changed back within the debounce saves the final value", async () => {
-    settingsFile = { density: "compact" };
+    settingsFile = { rowHeight: 26 };
     const app = setup();
     await app.settingsLoaded;
     flush();
-    app.setDensity("comfortable");
+    app.setRowHeight(40);
     flush();
     await new Promise((r) => setTimeout(r, 50));
-    app.setDensity("compact");
+    app.setRowHeight(26);
     flush();
     await new Promise((r) => setTimeout(r, 400));
-    expect((settingsFile as { density: string }).density).toBe("compact");
+    expect((settingsFile as { rowHeight: number }).rowHeight).toBe(26);
   });
   it("loading saves nothing, and an unreadable file is never overwritten by defaults", async () => {
     settingsFile = { theme: "dark" };

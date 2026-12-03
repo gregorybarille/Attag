@@ -22,10 +22,25 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Thumbnail sizes in pixels, sharp at 2x: the table's cover column, and
-/// search candidates.
+/// Thumbnail sizes in pixels, sharp at 2x: the table's cover column at the
+/// default row height, search candidates and larger rows, and the 160 px
+/// hover zoom.
 pub const ROW_THUMB: u32 = 48;
 pub const TILE_THUMB: u32 = 192;
+pub const ZOOM_THUMB: u32 = 320;
+
+/// The size a `thumb/<id>/<hash>[/<size>]` request asks for: 48 px when
+/// absent, else one of the sizes above (any other value is refused, so a
+/// request cannot fill the cache with sizes).
+pub fn thumb_size(requested: Option<&str>) -> Option<u32> {
+    match requested {
+        None => Some(ROW_THUMB),
+        Some(s) => s
+            .parse()
+            .ok()
+            .filter(|n| [ROW_THUMB, TILE_THUMB, ZOOM_THUMB].contains(n)),
+    }
+}
 
 /// The front cover: the first picture typed as one, or in MP4 (no types) the first picture.
 pub fn front(pictures: &[Picture], ty: TagType) -> Option<&Picture> {

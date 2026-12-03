@@ -5,13 +5,13 @@ import type {
   AppError, CoverItem, FieldEdit, FileError, FileResult, ImportEvent, ImportSummary, OperationInfo, RenameRule, SaveItem, SearchEvent, SearchSummary, TaskEvent, TaskSummary, Track, TrackId,
 } from "./types";
 import { COLUMN_BY_ID, DEFAULT_VISIBLE, type Column, type ColumnId } from "./lib/columns";
-import { DEFAULT_SETTINGS, MAX_WIDTH, MIN_WIDTH, parseSettings, type Density, type Preset, type Settings, type Theme } from "./lib/settings";
+import { DEFAULT_SETTINGS, MAX_WIDTH, MIN_WIDTH, parseSettings, type Preset, type Settings, type Theme } from "./lib/settings";
 import {
   applyChanges, forgetRows, sameValue, makeChanges, record, redoStep, revertChanges, undoStep,
   type Change, type Field, type History, type Pending, type Value,
 } from "./lib/edits";
 import { NO_QUICK_FILTERS, filterRows, quickFilter, type QuickFilters } from "./lib/filter";
-import { DEFAULT_PHRASES } from "./lib/rename";
+import { DEFAULT_PHRASES, type RenameView } from "./lib/rename";
 import { clickSelect, type Selection } from "./lib/selection";
 import { sortRows, type SortState } from "./lib/sort";
 
@@ -63,7 +63,7 @@ async function streamed<E extends { kind: string }, S>(
 /** Values a save sent, per row and field. */
 type Sent = Map<TrackId, Partial<Record<Field, Value>>>;
 
-export type Panel = "log" | "history" | "settings" | "rename" | "cover";
+export type Panel = "batch" | "log" | "history" | "settings" | "rename" | "cover";
 
 /** One finished operation in the log panel, with the files that failed. */
 export interface LogEntry {
@@ -95,6 +95,7 @@ export function createAppState() {
   const [cursor, setCursor] = createSignal<TrackId | null>(null);
   const [activeColumn, setActiveColumn] = createSignal<ColumnId | null>(null);
   const [panel, setPanel] = createSignal<Panel | null>(null);
+  const [renameView, setRenameView] = createSignal<RenameView | null>(null);
 
   // Pending edits live in a store keyed by row, so one cell edit updates one cell.
   const [pending, setPending] = createStore<Pending>({});
@@ -110,7 +111,7 @@ export function createAppState() {
   // The row whose cover the preview shows.
   const [coverPreview, setCoverPreview] = createSignal<TrackId | null>(null);
   const [theme, setTheme] = createSignal<Theme>(DEFAULT_SETTINGS.theme);
-  const [density, setDensity] = createSignal<Density>(DEFAULT_SETTINGS.density);
+  const [rowHeight, setRowHeight] = createSignal(DEFAULT_SETTINGS.rowHeight);
   const [widths, setWidths] = createSignal<Partial<Record<ColumnId, number>>>({});
   const [lastFolder, setLastFolder] = createSignal<string | null>(null);
   const [presets, setPresets] = createSignal<Preset[]>([]);
@@ -192,7 +193,7 @@ export function createAppState() {
 
   function applySettings(st: Settings) {
     setTheme(st.theme);
-    setDensity(st.density);
+    setRowHeight(st.rowHeight);
     setColumnIds(st.columns);
     setWidths(st.widths);
     setSort(st.sort ? { column: COLUMN_BY_ID[st.sort.column], dir: st.sort.dir } : null);
@@ -207,7 +208,7 @@ export function createAppState() {
   const currentSettings = (): Settings => {
     const so = sort();
     return {
-      theme: theme(), density: density(), columns: columnIds(), widths: widths(),
+      theme: theme(), rowHeight: rowHeight(), columns: columnIds(), widths: widths(),
       sort: so ? { column: so.column.id, dir: so.dir } : null, lastFolder: lastFolder(), safeMode: safeMode(),
       coverMaxDim: coverMaxDim(), coverQuality: coverQuality(), portableWarnings: portableWarnings(),
       cleanupPhrases: cleanupPhrases(), presets: presets(),
@@ -424,9 +425,34 @@ export function createAppState() {
     setHistory((h) => forgetRows(h, ids));
   }
 
+  /** The pending edits of `ids` (every row with edits when null), as plain objects for a command. */
+  function editsOf(ids: readonly TrackId[] | null): SaveItem[] {
+    const only = ids ? new Set(ids) : null;
+    const items: SaveItem[] = [];
+    // Only rows with edits are read, so a caller tracking this does not track every row.
+    for (const key of Object.keys(pending)) {
+      const id = Number(key);
+      if (only && !only.has(id)) continue;
+      const edits = Object.entries(pending[id]).map(([field, value]) => ({ field, value }) as FieldEdit);
+      items.push({ id, edits });
+    }
+    // Plain copies: the values are store proxies.
+    return JSON.parse(JSON.stringify(items));
+  }
+
+  /** Sets each row's own values, any number of fields per row, as one undo step. */
+  function editRows(values: ReadonlyMap<TrackId, Partial<Record<Field, Value>>>) {
+    if (writing) return;
+    const all = byId();
+    step([...values].flatMap(([id, fields]) => {
+      const t = all.get(id);
+      return t ? Object.entries(fields).flatMap(([f, v]) => makeChanges([t], pending, f as Field, v as Value)) : [];
+    }));
+  }
+
   return {
     tracks, progress, message, query, setQuery, sort, columns, columnIds, view, byId,
-    selection, selectedInView, cursor, activeColumn, setActiveColumn, panel, setPanel,
+    selection, selectedInView, cursor, activeColumn, setActiveColumn, panel, setPanel, renameView, setRenameView,
     pending, history, rowErrors, editing, setEditing, safeMode, setSafeMode, operations, unsaved, changedOnDisk,
     failedRows, portableWarnings, setPortableWarnings, cleanupPhrases, setCleanupPhrases,
     coverMaxDim, setCoverMaxDim, coverQuality, setCoverQuality, coverPreview, setCoverPreview,
@@ -485,7 +511,7 @@ export function createAppState() {
       setColumnIds(DEFAULT_VISIBLE);
       setWidths({});
     },
-    theme, setTheme, density, setDensity, presets, setPresets, quick, setQuick, log, settingsLoaded,
+    theme, setTheme, rowHeight, setRowHeight, presets, setPresets, quick, setQuick, log, settingsLoaded,
     clearLog() {
       setLog([]);
     },
@@ -557,13 +583,10 @@ export function createAppState() {
     },
     /** Sets a value per row as one undo step (Power Rename on a tag field). */
     editEach(field: Field, values: ReadonlyMap<TrackId, Value>) {
-      if (writing) return;
-      const all = byId();
-      step([...values].flatMap(([id, v]) => {
-        const t = all.get(id);
-        return t ? makeChanges([t], pending, field, v) : [];
-      }));
+      editRows(new Map([...values].map(([id, v]) => [id, { [field]: v }])));
     },
+    editRows,
+    editsOf,
     undo() {
       if (writing) return;
       const { history: h, step: s } = undoStep(history());
@@ -587,18 +610,9 @@ export function createAppState() {
 
     async save(onlySelected: boolean) {
       if (busy) return;
-      const only = onlySelected ? new Set(selectedInView()) : null;
-      const items: SaveItem[] = [];
-      for (const key of Object.keys(pending)) {
-        const id = Number(key);
-        if (only && !only.has(id)) continue;
-        const edits = Object.entries(pending[id]).map(([field, value]) => ({ field, value }) as FieldEdit);
-        items.push({ id, edits });
-      }
-      // Plain copies: the values are store proxies.
-      const plain: SaveItem[] = JSON.parse(JSON.stringify(items));
+      const plain = editsOf(onlySelected ? selectedInView() : null);
       const sent: Sent = new Map(plain.map((it) => [it.id, Object.fromEntries(it.edits.map((e) => [e.field, e.value]))]));
-      if (!items.length) return;
+      if (!plain.length) return;
       setEditing(null);
       writing = true;
       await runTask<TaskEvent, TaskSummary>(
@@ -635,14 +649,14 @@ export function createAppState() {
      * Apply rename: Rust recomputes the rule for `ids` and renames the files on disk.
      * `expected` holds the new names the preview showed; Rust refuses if its own differ.
      */
-    async renameFiles(rule: RenameRule, ids: TrackId[], expected: Record<TrackId, string>) {
+    async renameFiles(rule: RenameRule, ids: TrackId[], edits: SaveItem[], expected: Record<TrackId, string>) {
       if (busy) return;
       setEditing(null);
       writing = true;
       await runTask<TaskEvent, TaskSummary>(
         "Renaming",
         "rename_apply",
-        { rule, ids, expected },
+        { rule, ids, edits, expected },
         (e) => queueResults(e.results, null, true),
         (s, secs) => {
           const failed = s.failed ? `, ${s.failed} failed (see the marked rows)` : "";

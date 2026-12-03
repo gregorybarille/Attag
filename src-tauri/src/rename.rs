@@ -5,7 +5,7 @@
 
 use crate::error::AppError;
 use crate::log::WriteLog;
-use crate::model::{FileError, FileResult, TaskEvent, TaskSummary, Track, TrackId};
+use crate::model::{FieldEdit, FileError, FileResult, TaskEvent, TaskSummary, Track, TrackId};
 use crate::session::{Change, JournalEntry, Operation, Session, lock};
 use fancy_regex::{NoExpand, Regex, RegexBuilder};
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
@@ -770,27 +770,43 @@ fn check_names(
     true
 }
 
-fn items_of(session: &Mutex<Session>, ids: &[TrackId]) -> Vec<Item> {
+/// Unsaved edits per row, sent with a preview or an apply so the rule reads
+/// the values the table shows.
+pub type Edits = HashMap<TrackId, Vec<FieldEdit>>;
+
+fn items_of(session: &Mutex<Session>, ids: &[TrackId], edits: &Edits) -> Vec<Item> {
     let s = lock(session);
     ids.iter()
         .filter_map(|&id| {
-            s.get(id).map(|r| Item {
-                id,
-                path: r.path.clone(),
-                track: r.track.clone(),
+            s.get(id).map(|r| {
+                let mut track = r.track.clone();
+                for e in edits.get(&id).into_iter().flatten() {
+                    track.apply_edit(e);
+                }
+                Item {
+                    id,
+                    path: r.path.clone(),
+                    track,
+                }
             })
         })
         .collect()
 }
 
-/// The preview of `rule` on the rows `ids`, or `None` if superseded.
+/// The preview of `rule` on the rows `ids` with their unsaved `edits`, or `None` if superseded.
 pub fn preview(
     session: &Mutex<Session>,
     rule: &Rule,
     ids: &[TrackId],
+    edits: &Edits,
     live: &(dyn Fn() -> bool + Sync),
 ) -> Option<Preview> {
-    compute(rule, &items_of(session, ids), &volume_insensitive, live)
+    compute(
+        rule,
+        &items_of(session, ids, edits),
+        &volume_insensitive,
+        live,
+    )
 }
 
 // Renaming on disk ----------------------------------------------------------
@@ -1047,6 +1063,7 @@ pub fn apply(
     session: &Mutex<Session>,
     rule: &Rule,
     ids: &[TrackId],
+    edits: &Edits,
     expected: &HashMap<TrackId, String>,
     log: &WriteLog,
     mut emit: impl FnMut(TaskEvent),
@@ -1054,7 +1071,7 @@ pub fn apply(
     if rule.target != Target::FileName {
         return Err(AppError::Conflicts);
     }
-    let items = items_of(session, ids);
+    let items = items_of(session, ids, edits);
     let preview = compute(rule, &items, &volume_insensitive, &|| true).unwrap_or_default();
     if preview.error.is_some() || preview.conflicts > 0 {
         return Err(AppError::Conflicts);

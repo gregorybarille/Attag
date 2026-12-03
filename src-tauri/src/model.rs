@@ -101,6 +101,24 @@ pub enum FieldEdit {
     Genres(Vec<String>),
 }
 
+impl Track {
+    /// The row's tags with an unsaved edit applied, as the table shows them.
+    pub fn apply_edit(&mut self, edit: &FieldEdit) {
+        match edit.clone() {
+            FieldEdit::TrackNo(v) => self.track_no = v,
+            FieldEdit::TrackTotal(v) => self.track_total = v,
+            FieldEdit::DiscNo(v) => self.disc_no = v,
+            FieldEdit::DiscTotal(v) => self.disc_total = v,
+            FieldEdit::Title(v) => self.title = v,
+            FieldEdit::Artists(v) => self.artists = v,
+            FieldEdit::AlbumArtist(v) => self.album_artist = v,
+            FieldEdit::Album(v) => self.album = v,
+            FieldEdit::Date(v) => self.date = v,
+            FieldEdit::Genres(v) => self.genres = v,
+        }
+    }
+}
+
 /// The edits for one row, as sent by `save_tags`.
 #[derive(Deserialize, Clone, Debug)]
 pub struct SaveItem {
