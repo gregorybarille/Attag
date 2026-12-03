@@ -801,12 +801,16 @@ pub fn preview(
     edits: &Edits,
     live: &(dyn Fn() -> bool + Sync),
 ) -> Option<Preview> {
-    compute(
+    let mut p = compute(
         rule,
         &items_of(session, ids, edits),
         &volume_insensitive,
         live,
-    )
+    )?;
+    // The frontend shows only changes and issues; the rest would be about 1 MB of JSON per 20,000 rows.
+    p.rows
+        .retain(|r| r.new != r.old || !r.conflicts.is_empty() || !r.warnings.is_empty());
+    Some(p)
 }
 
 // Renaming on disk ----------------------------------------------------------

@@ -56,7 +56,7 @@ tests/fixtures/                       One tagged file per format + corrupt.mp3
 | `history_list` | — | `OperationInfo[]` | Newest first |
 | `reload_tracks` | `ids: number[]` | `FileResult[]` | Long task; re-reads files skipped as `ChangedOnDisk` |
 | `cancel_task` | — | — | Sets a flag checked before each walked entry and each file |
-| `rename_preview` | `rule: RenameRule`, `ids: number[]`, `edits: SaveItem[]`, `seq: number` | `RenamePreview \| null` | Not a long task (runs beside them, reads only); `null` once a request with a higher `seq` arrived |
+| `rename_preview` | `rule: RenameRule`, `ids: number[]`, `edits: SaveItem[]`, `seq: number` | `RenamePreview \| null` | Not a long task (runs beside them, reads only); `null` once a request with a higher `seq` arrived. `rows` holds only rows that change or have a conflict or warning (the counts cover all) |
 | `rename_apply` | `rule: RenameRule`, `ids: number[]`, `edits: SaveItem[]`, `expected: { [id]: newName }`, `onEvent: Channel<TaskEvent>` | `TaskSummary` | Long task; recomputes the preview, `Conflicts` if it has an error or a conflict; journals one "Apply rename" operation |
 | `cover_info` | `id` | `ImageInfo \| null` | Dimensions, format and byte size of the cover a row shows |
 | `cover_search` | `ids`, `maxDim`, `onEvent: Channel<SearchEvent>` | `SearchSummary` | Not a long task (writes nothing); one search at a time (`Busy`); the only command that uses the network |
@@ -94,7 +94,8 @@ Errors: commands return `AppError { kind, message }` with kind `Busy`,
 `batch { results: FileResult[], done }` every 64 files, `finished { summary }`.
 A `FileResult` carries the row id and either the file read back after the
 write or an error. The frontend applies result batches once per animation
-frame (like import batches). After a save, a saved row drops only the pending
+frame (like import batches), or at most every 300 ms while a sort is active,
+since each apply re-sorts the list; the end of the task applies the rest. After a save, a saved row drops only the pending
 values that were sent, so an edit made meanwhile stays pending.
 
 ## Data flow: import
@@ -113,8 +114,8 @@ values that were sent, so an edit made meanwhile stays pending.
 4. After each chunk the session lock is taken once to assign ids and record
    path, size and modified time; then a `batch` event is sent.
 5. The frontend buffers batches and appends them to the track list at most
-   once per animation frame, so a fast import never queues more renders than
-   frames. A file reported as failed again replaces its earlier error entry,
+   once per animation frame (every 300 ms while a sort is active), so a fast
+   import never queues more renders than frames. A file reported as failed again replaces its earlier error entry,
    and a file that later imports removes it.
 6. A drop or open during an import is queued and starts when it ends.
 
@@ -392,7 +393,11 @@ two imports is listed in both entries.
 
 `createAppState()` (in `state.ts`) is created once in `App` and shared through
 `AppContext`. Tracks are one signal holding an array; `view` is a memo:
-`sortRows(filterRows(tracks, query, visibleColumns) ∩ quickFilter, sort)`.
+`filterRows(sorted, query, visibleColumns) ∩ quickFilter`, where `sorted` is
+a memo of `sortRows(tracks, sort)`: the sort is stable, so the result is the
+same as filtering first, and a filter keystroke does not re-sort (43 ms by
+title at 50,000 rows); the cost is that a sort sorts every row even while a
+narrow filter shows few.
 Quick filters (Missing cover/title/artist/album/track number; the cover is one of the Missing choices since 2026-12-03, at the owner's request)
 combine with the text filter by AND; several missing fields
 match a row missing any of them. Like the text filter they use the values on
@@ -600,6 +605,12 @@ window (`onCloseRequested`).
   Theme tokens are HSL variables in `src/index.css`.
 
 ## Packaging
+
+- **Dev builds** are optimized (`[profile.dev]` in `src-tauri/Cargo.toml`):
+  dependencies at level 3, Attag at level 1, because the image crate's
+  generic decode and resize code compiles into Attag. A cover thumbnail
+  takes 8 ms instead of 242 ms (M2 Max); an Attag rebuild about 2 s. Step
+  debugging shows fewer variables.
 
 - **macOS**: `npm run tauri build -- --target aarch64-apple-darwin` gives
   an Apple Silicon `.app` and `.dmg`; `bundle.macOS.minimumSystemVersion` is

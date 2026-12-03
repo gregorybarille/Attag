@@ -90,7 +90,7 @@
             nw === old ? unchanged++ : changed++; if (cs.length) conflicts++;
             return { id, old, new: nw, conflicts: cs, warnings: nw.startsWith(".") ? [{ kind: "Hidden", message: "The name starts with a dot, which hides the file." }] : [] };
           });
-          return JSON.parse(JSON.stringify({ rows, changed, unchanged, conflicts, error: rule.find === "(" ? { field: "find", message: "Parsing error: unclosed group" } : null }));
+          return JSON.parse(JSON.stringify({ rows: rows.filter((r) => r.new !== r.old || r.conflicts.length || r.warnings.length), changed, unchanged, conflicts, error: rule.find === "(" ? { field: "find", message: "Parsing error: unclosed group" } : null }));
         }
         if (cmd === "rename_apply") {
           window.__applied = args;

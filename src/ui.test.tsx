@@ -24,7 +24,8 @@ function preview(args: { rule: RenameRule; ids: number[]; edits: SaveItem[] }) {
     return { id, old, new: n, conflicts: [], warnings: [] };
   });
   const changed = rows.filter((r) => r.new !== r.old).length;
-  return { rows, changed, unchanged: rows.length - changed, conflicts: 0, error: null };
+  // Like Rust: only rows that change or have an issue are sent.
+  return { rows: rows.filter((r) => r.new !== r.old), changed, unchanged: rows.length - changed, conflicts: 0, error: null };
 }
 
 vi.mock("@tauri-apps/api/core", () => ({

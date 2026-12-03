@@ -123,12 +123,14 @@ export function createAppState() {
 
   const columns = createMemo<Column[]>(() => columnIds().map((id) => COLUMN_BY_ID[id]));
   // Sort and filter use the values on disk, so editing a cell never moves rows.
+  // Sorted once per change of rows or sort; filtering keeps that order (the sort is stable), so a keystroke does
+  // not re-sort (43 ms by title at 50,000 rows). The cost: a sort or a save batch sorts every row, even while a
+  // narrow filter shows few of them.
+  const sorted = createMemo(() => sortRows(tracks(), sort()));
   const view = createMemo(() => {
     const q = quick();
-    const rows = filterRows(tracks(), query(), columns());
-    const active = q.missing.length > 0;
-    const kept = active ? rows.filter((t) => quickFilter(t, q)) : rows;
-    return sortRows(kept, sort());
+    const rows = filterRows(sorted(), query(), columns());
+    return q.missing.length > 0 ? rows.filter((t) => quickFilter(t, q)) : rows;
   });
   // Actions apply to what the user can see: selected rows hidden by the filter are left alone.
   const selectedInView = createMemo(
@@ -160,10 +162,13 @@ export function createAppState() {
   let pendingResults: { results: FileResult[]; sent: Sent | null; keepErrors: boolean; wrote: number }[] = [];
   let frame = 0;
   let lastFlush = 0;
-  /** `force` applies everything now; otherwise, with a sort active, rows are added at most every 300 ms (each add re-sorts the list). */
+  /**
+   * `force` applies everything now; otherwise, with a sort active, rows and results (which change rows) are applied
+   * at most every 300 ms: each apply re-sorts the list, 43 ms by title at 50,000 rows.
+   */
   function flushPending(force = true) {
     frame = 0;
-    if (!force && pendingTracks.length && sort() && performance.now() - lastFlush < 300) {
+    if (!force && (pendingTracks.length || pendingResults.length) && sort() && performance.now() - lastFlush < 300) {
       frame = requestAnimationFrame(() => flushPending(false));
       return;
     }
