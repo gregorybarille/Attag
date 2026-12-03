@@ -25,6 +25,8 @@ pub struct AppState {
     preview_seq: Arc<AtomicU64>,
     /// The app cache folder (thumbnails, downloads, undo pictures), set at startup.
     pub cache: Arc<std::sync::OnceLock<PathBuf>>,
+    /// The app config folder (settings), set at startup.
+    pub config: Arc<std::sync::OnceLock<PathBuf>>,
     /// Set while a cover search runs; one at a time.
     searching: Arc<AtomicBool>,
     search_cancel: Arc<AtomicBool>,
@@ -42,6 +44,7 @@ impl Default for AppState {
             log: Default::default(),
             preview_seq: Default::default(),
             cache: Default::default(),
+            config: Default::default(),
             searching: Default::default(),
             search_cancel: Default::default(),
             http_limits: Default::default(),
@@ -240,6 +243,38 @@ pub async fn rename_apply(
         })
     })
     .await?
+}
+
+impl AppState {
+    fn settings_path(&self) -> Option<PathBuf> {
+        self.config.get().map(|d| d.join("settings.json"))
+    }
+}
+
+/// The saved settings, or `null` (defaults) when there are none or they are unreadable.
+#[tauri::command]
+pub async fn settings_load(state: State<'_, AppState>) -> Result<serde_json::Value, AppError> {
+    let Some(path) = state.settings_path() else {
+        return Ok(serde_json::Value::Null);
+    };
+    tauri::async_runtime::spawn_blocking(move || crate::settings::load(&path))
+        .await
+        .map_err(|e| AppError::Task(e.to_string()))?
+        .map_err(|e| AppError::Settings(format!("settings.json cannot be read: {e}")))
+}
+
+#[tauri::command]
+pub async fn settings_save(
+    settings: serde_json::Value,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let Some(path) = state.settings_path() else {
+        return Err(AppError::Settings("the app has no config folder".into()));
+    };
+    tauri::async_runtime::spawn_blocking(move || crate::settings::save(&path, &settings))
+        .await
+        .map_err(|e| AppError::Task(e.to_string()))?
+        .map_err(|e| AppError::Settings(e.to_string()))
 }
 
 /// Size, dimensions and format of the cover a row shows; `None` without one.

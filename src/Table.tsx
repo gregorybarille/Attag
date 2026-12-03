@@ -1,13 +1,14 @@
-import { For, Show, createMemo, createSignal, onSettled, useContext } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onSettled, useContext } from "solid-js";
 import { current, displayValue, parseValue } from "./lib/edits";
 import { AppContext } from "./state";
-import { COLUMNS, type Column } from "./lib/columns";
+import { COLUMNS, type Column, type ColumnId } from "./lib/columns";
 import { visibleRange } from "./lib/virtual";
 import type { Track } from "./types";
 import { coverUrl } from "./CoverPanel";
 
-const ROW_H = 26;
 const HEADER_H = 30;
+/** Pointer travel before a press on a header becomes a column drag instead of a sort click. */
+const DRAG_START_PX = 4;
 const OVERSCAN = 8;
 
 export function Table() {
@@ -20,11 +21,21 @@ export function Table() {
   const [scrolling, setScrolling] = createSignal(false);
   let scrollTimer: ReturnType<typeof setTimeout> | undefined;
   const loaded = new Set<string>();
+  const rowH = () => (app.density() === "comfortable" ? 32 : 26);
   // Widths live in CSS variables on the root so resizing never re-renders rows.
-  const widths: Record<string, number> = Object.fromEntries(COLUMNS.map((c) => [c.id, c.width]));
+  const width = (id: ColumnId) => app.widths()[id] ?? COLUMNS.find((c) => c.id === id)!.width;
+  createEffect(
+    () => COLUMNS.map((c) => width(c.id)),
+    (ws) => {
+      COLUMNS.forEach((c, i) => root?.style.setProperty(`--w-${c.id}`, `${ws[i]}px`));
+    },
+  );
+  // Column being dragged to a new place, and where it would land (x of the gap, in header coordinates).
+  const [drag, setDrag] = createSignal<{ id: ColumnId; x: number } | null>(null);
+  let header!: HTMLDivElement;
 
   const range = createMemo(() =>
-    visibleRange(scrollTop(), viewportH() - HEADER_H, ROW_H, app.view().length, OVERSCAN),
+    visibleRange(scrollTop(), viewportH() - HEADER_H, rowH(), app.view().length, OVERSCAN),
   );
   const rows = createMemo(() => app.view().slice(range().start, range().end));
 
@@ -38,65 +49,147 @@ export function Table() {
   });
 
   function scrollToIndex(i: number) {
-    const top = i * ROW_H;
+    const h = rowH();
+    const top = i * h;
     const visible = scroller.clientHeight - HEADER_H;
     if (top < scroller.scrollTop) scroller.scrollTop = top;
-    else if (top + ROW_H > scroller.scrollTop + visible) scroller.scrollTop = top + ROW_H - visible;
+    else if (top + h > scroller.scrollTop + visible) scroller.scrollTop = top + h - visible;
   }
 
   function onKeyDown(e: KeyboardEvent) {
     // Keys typed in the cell editor are its own.
     if (e.target !== scroller) return;
+    if (e.key === "Enter" && e.shiftKey) {
+      e.preventDefault();
+      const t = app.byId().get(app.cursor() ?? -1);
+      if (t?.cover_hash) app.setCoverPreview(t.id);
+      return;
+    }
     if (e.key === "F2" || e.key === "Enter") {
       e.preventDefault();
       app.startEdit();
       return;
     }
-    const page = Math.max(1, Math.floor((scroller.clientHeight - HEADER_H) / ROW_H) - 1);
-    const delta = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page }[e.key];
+    if (e.key === " ") {
+      // Space adds or removes the cursor row, like Cmd/Ctrl+click.
+      e.preventDefault();
+      const i = app.view().findIndex((t) => t.id === app.cursor());
+      if (i >= 0) app.click(i, { toggle: true, range: false });
+      return;
+    }
+    const page = Math.max(1, Math.floor((scroller.clientHeight - HEADER_H) / rowH()) - 1);
+    const n = app.view().length;
+    const delta = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page, Home: -n, End: n }[e.key];
     if (!delta) return;
     e.preventDefault();
     const i = app.moveCursor(delta, e.shiftKey);
     if (i != null) scrollToIndex(i);
   }
 
-  function startResize(e: PointerEvent, id: string) {
+  function startResize(e: PointerEvent, id: ColumnId) {
     e.preventDefault();
+    e.stopPropagation();
     const handle = e.currentTarget as HTMLElement;
     handle.setPointerCapture(e.pointerId);
     const startX = e.clientX;
-    const start = widths[id];
+    const start = width(id);
+    let w = start;
     const move = (ev: PointerEvent) => {
-      widths[id] = Math.max(24, Math.round(start + ev.clientX - startX));
-      root.style.setProperty(`--w-${id}`, `${widths[id]}px`);
+      w = Math.max(24, Math.round(start + ev.clientX - startX));
+      root.style.setProperty(`--w-${id}`, `${w}px`);
     };
     const end = () => {
       handle.removeEventListener("pointermove", move);
       handle.removeEventListener("pointerup", end);
       handle.removeEventListener("pointercancel", end);
+      // Stored once at the end, so a drag re-renders nothing.
+      app.setColumnWidth(id, w);
     };
     handle.addEventListener("pointermove", move);
     handle.addEventListener("pointerup", end);
     handle.addEventListener("pointercancel", end);
   }
 
+  /** Where a column dropped at clientX lands: its index among the other columns, and the gap's x. */
+  function dropTarget(id: ColumnId, clientX: number): { index: number; x: number } {
+    const cells = [...header.querySelectorAll<HTMLElement>("[data-col]")];
+    const origin = header.getBoundingClientRect().left;
+    let index = 0;
+    let x = 0;
+    for (const c of cells) {
+      const r = c.getBoundingClientRect();
+      if (c.dataset.col !== id && clientX > r.left + r.width / 2) index++;
+      if (clientX > r.left + r.width / 2) x = r.right - origin;
+    }
+    return { index, x };
+  }
+
+  /** A press on a header: a click sorts, a drag moves the column (pointer events, no HTML5 drag and drop). */
+  function pressHeader(e: PointerEvent, column: Column) {
+    if (e.button !== 0) return;
+    const cell = e.currentTarget as HTMLElement;
+    cell.setPointerCapture(e.pointerId);
+    const startX = e.clientX;
+    let dragging = false;
+    const move = (ev: PointerEvent) => {
+      if (!dragging && Math.abs(ev.clientX - startX) < DRAG_START_PX) return;
+      dragging = true;
+      setDrag({ id: column.id, x: dropTarget(column.id, ev.clientX).x });
+    };
+    const end = (ev: PointerEvent) => {
+      cell.removeEventListener("pointermove", move);
+      cell.removeEventListener("pointerup", end);
+      cell.removeEventListener("pointercancel", end);
+      setDrag(null);
+      if (ev.type === "pointercancel") return;
+      if (dragging) app.moveColumn(column.id, dropTarget(column.id, ev.clientX).index);
+      else app.sortBy(column);
+      // A mouse click leaves the arrow keys working on the rows, as before headers took focus.
+      scroller.focus({ preventScroll: true });
+    };
+    cell.addEventListener("pointermove", move);
+    cell.addEventListener("pointerup", end);
+    cell.addEventListener("pointercancel", end);
+  }
+
+  /** Keyboard on a focused header: Enter or Space sorts, Alt+arrows resize, Alt+Shift+arrows move. */
+  function headerKey(e: KeyboardEvent, column: Column) {
+    const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      app.sortBy(column);
+    } else if (step && e.altKey && e.shiftKey) {
+      e.preventDefault();
+      app.moveColumn(column.id, app.columnIds().indexOf(column.id) + step);
+      // The header is re-created in its new place; keep the focus on it.
+      queueMicrotask(() => header.querySelector<HTMLElement>(`[data-col="${column.id}"]`)?.focus());
+    } else if (step && e.altKey) {
+      e.preventDefault();
+      app.setColumnWidth(column.id, width(column.id) + step * 16);
+    }
+  }
+
   const HeaderCell = (props: { column: Column }) => (
     <div
       role="columnheader"
+      data-col={props.column.id}
+      tabindex="0"
       aria-sort={app.sort()?.column.id === props.column.id ? (app.sort()!.dir === "asc" ? "ascending" : "descending") : "none"}
-      title={props.column.label}
-      class={["relative flex shrink-0 items-center gap-1 px-2 hover:bg-accent hover:text-foreground", { "justify-end": props.column.numeric, "text-foreground": app.sort()?.column.id === props.column.id }]}
+      aria-label={props.column.label}
+      title={`${props.column.label}: click to sort, drag to move`}
+      class={[
+        "relative flex shrink-0 cursor-default items-center gap-1 px-2 outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60",
+        { "justify-end": props.column.numeric, "text-foreground": app.sort()?.column.id === props.column.id, "opacity-50": drag()?.id === props.column.id },
+      ]}
       style={{ width: `var(--w-${props.column.id})` }}
-      onClick={(e) => {
-        if (!(e.target as HTMLElement).dataset.resize) app.sortBy(props.column);
-      }}
+      onPointerDown={(e) => pressHeader(e, props.column)}
+      onKeyDown={(e) => headerKey(e, props.column)}
     >
       <span class="truncate">{props.column.icon ? "" : props.column.label}</span>
       <Show when={app.sort()?.column.id === props.column.id}>
         <span class="text-[9px] text-primary">{app.sort()?.dir === "asc" ? "▲" : "▼"}</span>
       </Show>
       <div
-        data-resize="1"
         class="absolute top-1.5 right-0 h-[calc(100%-12px)] w-1.5 cursor-col-resize border-r hover:border-primary hover:border-r-2"
         onPointerDown={(e) => startResize(e, props.column.id)}
       />
@@ -189,7 +282,9 @@ export function Table() {
       <button
         class="size-5 overflow-hidden rounded-[3px] bg-muted outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
         aria-label="Show cover"
-        title="Show cover"
+        title={`Show cover (${navigator.userAgent.includes("Mac") ? "⇧" : "Shift+"}Enter)`}
+        // Kept out of the Tab order: Shift+Enter on the grid opens the cursor row's cover.
+        tabindex="-1"
         onClick={(e) => {
           e.stopPropagation();
           app.setCoverPreview(props.id);
@@ -260,7 +355,7 @@ export function Table() {
     <div
       ref={(el) => {
         root = el;
-        for (const c of COLUMNS) el.style.setProperty(`--w-${c.id}`, `${c.width}px`);
+        for (const c of COLUMNS) el.style.setProperty(`--w-${c.id}`, `${width(c.id)}px`);
       }}
       class="flex h-full min-h-0 flex-col select-none"
     >
@@ -279,14 +374,18 @@ export function Table() {
         onKeyDown={onKeyDown}
       >
         <div
+          ref={header}
           role="row"
           aria-rowindex={1}
           class="sticky top-0 z-10 flex w-max min-w-full border-b bg-card text-xs text-muted-foreground"
           style={{ height: `${HEADER_H}px` }}
         >
           <For each={app.columns()}>{(c) => <HeaderCell column={c} />}</For>
+          <Show when={drag()}>
+            {(d) => <div class="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-primary" style={{ left: `${Math.max(0, d().x - 1)}px` }} />}
+          </Show>
         </div>
-        <div class="relative" style={{ height: `${app.view().length * ROW_H}px` }}>
+        <div class="relative" style={{ height: `${app.view().length * rowH()}px` }}>
           <For each={rows()} keyed={false}>
             {(t, i) => (
               <div
@@ -305,7 +404,7 @@ export function Table() {
                       ? "shadow-[inset_3px_0_0_var(--color-destructive)]"
                       : { "shadow-[inset_3px_0_0_var(--color-warning)]": !!app.pending[t().id] },
                 ]}
-                style={{ height: `${ROW_H}px`, transform: `translateY(${(range().start + i) * ROW_H}px)` }}
+                style={{ height: `${rowH()}px`, transform: `translateY(${(range().start + i) * rowH()}px)` }}
                 onClick={(e) => app.click(range().start + i, { toggle: e.metaKey || e.ctrlKey, range: e.shiftKey })}
               >
                 <For each={app.columns()}>{(c) => <Cell column={c} track={t()} />}</For>

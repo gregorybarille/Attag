@@ -17,10 +17,13 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (cmd === "import_paths" || cmd === "save_tags" || cmd === "undo_operation" || cmd === "rename_apply" || cmd === "cover_write") {
       return new Promise((resolve, reject) => (reply = { resolve, reject }));
     }
+    if (cmd === "settings_load") return settingsFile === "throw" ? Promise.reject(new Error("io")) : Promise.resolve(settingsFile);
+    if (cmd === "settings_save") settingsFile = (args as { settings: unknown }).settings;
     return Promise.resolve(cmd === "history_list" ? historyList : undefined);
   },
 }));
 let confirmAnswer = false;
+let settingsFile: unknown = null;
 let historyList: unknown[] = [];
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: async () => null, confirm: async () => confirmAnswer }));
 globalThis.requestAnimationFrame = ((f: FrameRequestCallback) => setTimeout(() => f(0), 0)) as typeof requestAnimationFrame;
@@ -44,6 +47,7 @@ function setup() {
 }
 
 beforeEach(() => {
+  settingsFile = null;
   historyList = [];
   channel = null;
   reply = null;
@@ -97,20 +101,6 @@ describe("import lifecycle", () => {
     const imports = calls.filter((c) => c.cmd === "import_paths");
     expect(imports).toHaveLength(2);
     expect((imports[1].args as { paths: string[] }).paths).toEqual(["/b"]);
-  });
-
-  it("re-importing a failing file does not list its error twice", async () => {
-    const app = setup();
-    for (let i = 0; i < 2; i++) {
-      const done = app.importPaths(["/m"]);
-      channel!({ kind: "started", total: 1 });
-      channel!({ kind: "batch", tracks: [], errors: [{ path: "/m/bad.mp3", reason: "bad" }], done: 1 });
-      channel!({ kind: "finished", summary: { imported: 0, failed: 1, cancelled: false } });
-      reply!.resolve({ imported: 0, failed: 1, cancelled: false });
-      await done;
-      await tick();
-    }
-    expect(app.errors()).toHaveLength(1);
   });
 
   it("cancel also drops imports queued behind the running one", async () => {
@@ -375,5 +365,93 @@ describe("covers", () => {
     await tick();
     expect(app.byId().get(2)?.cover_hash).toBeNull();
     expect(app.message()).toMatch(/Covers written: 1 file/);
+  });
+});
+
+describe("settings", () => {
+  it("are saved after a change and restored by the next launch", async () => {
+    const first = setup();
+    await first.settingsLoaded;
+    first.setTheme("dark");
+    first.setDensity("comfortable");
+    first.moveColumn("title", 0);
+    first.toggleColumn("genre");
+    first.setColumnWidth("title", 333);
+    flush();
+    first.sortBy(first.columns()[0]);
+    first.setSafeMode(true);
+    first.setPresets([{ name: "Tidy", rule: { target: "file_name", mode: "pattern", find: "%title%", replace: "", regex: false, case_sensitive: false, trim: true, collapse_spaces: false, case: "none", dedupe: false } }]);
+    flush();
+    await new Promise((r) => setTimeout(r, 350));
+    expect(calls.some((c) => c.cmd === "settings_save")).toBe(true);
+
+    const next = setup();
+    await next.settingsLoaded;
+    flush();
+    expect(next.theme()).toBe("dark");
+    expect(next.density()).toBe("comfortable");
+    expect(next.columnIds()).toEqual(first.columnIds());
+    expect(next.columnIds()[0]).toBe("title");
+    expect(next.columnIds()).toContain("genre");
+    expect(next.widths().title).toBe(333);
+    expect(next.sort()).toMatchObject({ column: { id: "title" }, dir: "asc" });
+    expect(next.safeMode()).toBe(true);
+    expect(next.presets().map((p) => p.name)).toEqual(["Tidy"]);
+  });
+  it("a setting changed and changed back within the debounce saves the final value", async () => {
+    settingsFile = { density: "compact" };
+    const app = setup();
+    await app.settingsLoaded;
+    flush();
+    app.setDensity("comfortable");
+    flush();
+    await new Promise((r) => setTimeout(r, 50));
+    app.setDensity("compact");
+    flush();
+    await new Promise((r) => setTimeout(r, 400));
+    expect((settingsFile as { density: string }).density).toBe("compact");
+  });
+  it("loading saves nothing, and an unreadable file is never overwritten by defaults", async () => {
+    settingsFile = { theme: "dark" };
+    const a = setup();
+    await a.settingsLoaded;
+    flush();
+    await new Promise((r) => setTimeout(r, 350));
+    expect(calls.some((c) => c.cmd === "settings_save")).toBe(false);
+    settingsFile = "throw";
+    const b = setup();
+    await b.settingsLoaded;
+    flush();
+    await new Promise((r) => setTimeout(r, 350));
+    expect(calls.some((c) => c.cmd === "settings_save")).toBe(false);
+  });
+  it("a corrupt file gives defaults silently; an unreadable one gives defaults and a status line, no dialog", async () => {
+    settingsFile = "{ not json";
+    const a = setup();
+    await a.settingsLoaded;
+    flush();
+    await new Promise((r) => setTimeout(r, 350));
+    expect(a.theme()).toBe("system");
+    expect(a.message()).toBe("");
+    settingsFile = "throw";
+    const b = setup();
+    await b.settingsLoaded;
+    flush();
+    expect(b.columnIds()).toEqual(["cover", "tags", "track", "title", "artist", "album"]);
+    // No dialog: a line in the status bar says changes are not saved.
+    expect(b.message()).toMatch(/not saved this session/);
+  });
+});
+
+describe("log", () => {
+  it("records each task with its failed files", async () => {
+    const app = setup();
+    const done = app.importPaths(["/m"]);
+    channel!({ kind: "batch", tracks: [track(1)], errors: [{ path: "/m/bad.mp3", reason: "Not an audio file" }], done: 2 });
+    reply!.resolve({ imported: 1, failed: 1, cancelled: false });
+    channel!({ kind: "finished", summary: { imported: 1, failed: 1, cancelled: false } } as never);
+    await done;
+    expect(app.log()).toHaveLength(1);
+    expect(app.log()[0]).toMatchObject({ label: "Importing", failures: [{ path: "/m/bad.mp3", message: "Not an audio file" }] });
   });
 });

@@ -15,6 +15,8 @@ pub enum AppError {
     PreviewOutdated,
     #[error("A background task failed: {0}")]
     Task(String),
+    #[error("The settings could not be saved: {0}")]
+    Settings(String),
 }
 
 impl AppError {
@@ -25,6 +27,7 @@ impl AppError {
             AppError::Conflicts => "Conflicts",
             AppError::PreviewOutdated => "PreviewOutdated",
             AppError::Task(_) => "Task",
+            AppError::Settings(_) => "Settings",
         }
     }
 }

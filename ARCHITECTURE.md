@@ -9,8 +9,9 @@ decision taken along the way.
 ```
 src/                    Frontend (Solid 2, TypeScript, Tailwind 4)
   main.tsx              Entry: render(<App/>)
-  App.tsx               Shell: header, filter bar, side panel, status bar, shortcuts, drag-drop
-  RenamePanel.tsx       Power Rename side panel: rule form, live preview, apply
+  App.tsx               Shell: header, filter bar, quick filters, column menu, side panels (batch edit,
+                        history, log, settings), status bar, shortcuts and their overlay, drag-drop
+  RenamePanel.tsx       Power Rename side panel: presets, rule form, live preview, apply
   CoverPanel.tsx        Find cover panel (search, choose, Replace or Keep, apply) and the cover preview
   ui.tsx                Shared button styles and the side panel shell
   Table.tsx             Hand-written virtualized table
@@ -20,7 +21,8 @@ src/                    Frontend (Solid 2, TypeScript, Tailwind 4)
   lib/                  Pure logic, unit tested: columns, sort, filter, virtual, selection,
                         edits (pending edits, undo/redo history, input parsing),
                         rename (cleanup pattern, tag results, request numbers), diff,
-                        cover (choices to write, Replace/Keep, settings validation)
+                        cover (choices to write, Replace/Keep, settings validation),
+                        settings (saved settings parsing, presets), filter (text and quick filters)
 src-tauri/src/          Backend (Rust, Tauri 2)
   lib.rs                Builder: plugins, state, command list
   commands.rs           Tauri commands and AppState
@@ -30,6 +32,7 @@ src-tauri/src/          Backend (Rust, Tauri 2)
   rename.rs             Power Rename: rule evaluation, name conflicts, renames on disk and their undo
   cover.rs              Cover art: shown picture, hash, thumbnails, resize for embedding, set/remove task
   search.rs             Cover search: album groups, rate limiter, HTTP disk cache, MusicBrainz/CAA parsing
+  settings.rs           Settings files in the app config folder; window size and position
   log.rs                Append-only log of every tag write and rename
   scan.rs               Folder walk and filtering
   read.rs               Tag and property reading with lofty
@@ -38,6 +41,7 @@ src-tauri/src/          Backend (Rust, Tauri 2)
   error.rs              AppError, serialized as { kind, message }
 src-tauri/examples/make_fixtures.rs   Writes tags into the fixture corpus
 scripts/make-fixtures.sh              Regenerates tests/fixtures (needs ffmpeg)
+scripts/build-linux.sh                Builds the Linux packages in Docker (packaging/linux/Dockerfile)
 tests/fixtures/                       One tagged file per format + corrupt.mp3
 ```
 
@@ -58,6 +62,8 @@ tests/fixtures/                       One tagged file per format + corrupt.mp3
 | `cover_search` | `ids`, `maxDim`, `onEvent: Channel<SearchEvent>` | `SearchSummary` | Not a long task (writes nothing); one search at a time (`Busy`); the only command that uses the network |
 | `cover_search_cancel` | — | — | Checked between requests |
 | `cover_write` | `items: { ids, source: candidate\|file\|remove }[]`, `embed: { max_dim, quality }`, `safe`, `onEvent` | `TaskSummary` | Long task; journals one "Set cover" or "Remove cover" operation |
+| `settings_load` | — | `unknown` (JSON or `null`) | `null` when the file is missing or corrupt; `Settings` error when it exists but cannot be read; the frontend validates every value |
+| `settings_save` | `settings` (JSON) | — | Atomic write; `Settings` error if the folder cannot be written |
 | `clear_tracks` | — | — | Empties the session; also called when the frontend starts, so a webview reload cannot leave Rust holding rows the UI lost |
 
 Long tasks run in `spawn_blocking`, one at a time across import, save, undo
@@ -298,11 +304,61 @@ write or an error.
    non-number for Track, are conflicts), and sets the values as pending
    edits in one undo step. They reach disk on Save.
 
+## Settings
+
+- **Files** (app config folder, `~/Library/Application Support/local.attag.app`
+  on macOS, `~/.config/local.attag.app` on Linux): `settings.json` belongs to
+  the frontend, `window.json` to Rust. Two files, so neither side can
+  overwrite the other's keys.
+- **settings.json** holds theme, density, visible columns in order, widths,
+  sort, last dialog folder, safe mode, cover size and quality, the
+  portable-names warning, cleanup phrases and Power Rename presets. Rust
+  stores and returns it without reading it. `parseSettings` (`lib/settings.ts`)
+  checks each value on its own and replaces an invalid one with its default,
+  so a corrupt, old or hand-edited file never stops the app and shows no
+  error. The track list and the journal are not kept.
+- **Saving**: an effect serializes the settings and saves 300 ms after the
+  last change (a column drag saves once, on release); a change back to what
+  is on disk cancels the pending save. Loading saves nothing. Nothing is
+  saved until the saved settings have been applied, so defaults never
+  overwrite them. If the file exists but cannot be read (permissions, I/O
+  error), the app uses defaults, says so in the status bar, and saves nothing
+  that session, so the file is never replaced. A change made less than 300 ms before quitting is lost.
+- **Window**: Rust saves size and position (logical pixels) when the window
+  is asked to close and when the app quits (`RunEvent::ExitRequested` and
+  `RunEvent::Exit`; Cmd+Q sends no close request), and restores them in `setup` before showing the
+  window (it starts hidden, so it does not jump). `settings::fit` keeps a
+  saved position only if it is still on a screen (else the window is
+  centred), no bigger than that screen, moved up if it would run off the
+  bottom. A maximized window keeps the
+  size it had before, and opens maximized. macOS full screen is saved as a
+  plain window of that size. The theme is applied once the frontend has
+  loaded the settings, so a forced theme can show the system theme for a
+  moment at launch.
+- **Last folder**: the folder holding the first picked file or folder; Open
+  files, Open folder and Set cover from file open there.
+
+## Log
+
+`runTask` adds an entry for every streamed task (import, save, undo,
+rename, cover write) when it ends, with the summary line and each failed
+file (path and readable message). The log panel lists them newest first;
+"Copy details" copies one entry as text (clipboard API, falling back to a
+hidden text area). It keeps the newest 200 entries and shows the first 100
+failures of an entry until asked for all. The status bar's error count
+counts the failures in the log and opens it. Import errors no longer have a
+panel of their own; clearing the log clears the count. A file that fails in
+two imports is listed in both entries.
+
 ## Frontend state
 
 `createAppState()` (in `state.ts`) is created once in `App` and shared through
 `AppContext`. Tracks are one signal holding an array; `view` is a memo:
-`sortRows(filterRows(tracks, query, visibleColumns), sort)`.
+`sortRows(filterRows(tracks, query, visibleColumns) ∩ quickFilter, sort)`.
+Quick filters (No cover, Missing title/artist/album/track number, Unsaved)
+combine with each other and the text filter by AND; several missing fields
+match a row missing any of them. Like the text filter they use the values on
+disk; Unsaved looks at pending edits.
 `selectedInView` is the selected ids that the current view shows; the status
 bar count and "Remove from list" use it, so hidden rows are never acted on.
 
@@ -325,7 +381,7 @@ window (`onCloseRequested`).
 
 ## Table
 
-- Fixed row height (26 px). `visibleRange()` computes `[start, end)` from
+- Fixed row height: 26 px (compact) or 32 px (comfortable density). `visibleRange()` computes `[start, end)` from
   `scrollTop` and the viewport height (from a ResizeObserver), plus 8 rows of
   overscan. Rows are absolutely positioned with `translateY` inside a spacer
   of full height.
@@ -333,7 +389,21 @@ window (`onCloseRequested`).
   only updates their text.
 - Column widths are CSS variables (`--w-<id>`) on the table root, set with
   `style.setProperty` during a pointer-event drag, so resizing never
-  re-renders rows. No HTML5 drag and drop anywhere (SPEC 5.7).
+  re-renders rows; the width is stored once the drag ends. No HTML5 drag and
+  drop anywhere (SPEC 5.7).
+- Column order: pressing a header and moving 4 px starts a drag (pointer
+  capture); a line shows where the column lands and release moves it. A
+  press without movement sorts. The Columns menu lists shown columns in
+  order with move buttons, hidden ones below, and "Reset columns" (default
+  set, order and widths). The last shown column cannot be hidden.
+- Keyboard: headers are focusable; Enter or Space sorts, Alt+←/→ resizes by
+  16 px, Alt+Shift+←/→ moves the column (focus follows it). On the grid,
+  Space adds or removes the cursor row from the selection, Home and End jump,
+  Shift+Enter opens the cursor row's cover. Thumbnails are out of the Tab
+  order. `?` or Cmd/Ctrl+/ shows the shortcut overlay, which takes focus and
+  gives it back on close; while it is open Tab stays on its close button and
+  global shortcuts are ignored. A mouse click on a header leaves the focus on
+  the grid, so the arrow keys keep moving the cursor.
 - Sort: `Intl.Collator(undefined, { numeric: true, sensitivity: "base" })`
   for text, numeric for numbers, empty values last in both directions, stable.
 - Filter: case-insensitive substring over visible text columns, debounced
@@ -411,8 +481,16 @@ window (`onCloseRequested`).
 - **Volume model**: a folder is either case-insensitive and
   normalization-insensitive (macOS default) or neither (case-sensitive macOS
   volumes, and every Linux folder, as SPEC 5.13 states).
-- **Cleanup phrases and the portable-names setting** last for the app
-  session, like safe mode; saved presets are iteration 5.
+- **Cleanup phrases, the portable-names setting and safe mode** are saved
+  with the other settings (iteration 5).
+- **Contrast**: primary is `210 83% 42%` in light mode and `210 83% 65%`
+  with dark text on primary buttons in dark mode, so every text pair meets
+  WCAG AA (4.5:1) in both themes; the ssix values gave 3.3 to 4.0 for white
+  on primary.
+- **Theme**: "Follow the system", Light or Dark; a choice sets
+  `data-theme` on `<html>`, which overrides the media query.
+- **Presets** save the rule without the portable-names warning (a setting).
+  Saving under an existing name replaces that preset; the form says so.
 - **Undo is not cancellable**: an operation half undone could not be undone
   again, and a restore is as fast as a save.
 - **Session generation**: `clear` bumps a counter; an import started before
@@ -421,6 +499,22 @@ window (`onCloseRequested`).
 - **UI**: flat slate theme modelled on the owner's ssix app (monospace UI
   font, blue primary, 1 px borders), light and dark following the system.
   Theme tokens are HSL variables in `src/index.css`.
+
+## Packaging
+
+- **macOS**: `npm run tauri build -- --target universal-apple-darwin` gives
+  a universal `.app` and `.dmg`; `bundle.macOS.minimumSystemVersion` is 11.0
+  (Tailwind 4 needs Safari 16.4's WebKit, available from Big Sur). Not
+  signed or notarized.
+- **Linux**: `scripts/build-linux.sh` builds in Docker on Ubuntu 22.04
+  (`packaging/linux/Dockerfile`), the oldest release with WebKitGTK 4.1 that
+  the app supports, so the binary needs glibc 2.35 or later. `.deb` and
+  `.rpm` depend on the system WebKitGTK 4.1; the AppImage bundles it. Under
+  emulation (Docker on Apple Silicon) Tauri's AppImage step cannot start the
+  linuxdeploy tools, which are AppImages, so `packaging/linux/appimage.sh`
+  extracts them and runs linuxdeploy on the AppDir Tauri prepared.
+- The bundle identifier `local.attag.app` makes Tauri warn that it ends in
+  `.app`; it was the owner's choice and is kept.
 
 ## Testing
 
@@ -447,4 +541,10 @@ window (`onCloseRequested`).
   front cover equals the new image, other pictures and all other metadata
   unchanged, undo exact; remove, set, undo to no cover, undo the removal;
   both write modes. No test touches the network.
-- `npm test` runs `src/lib/*.test.ts` and `src/state.test.ts`.
+- `tests/settings.rs`: settings round-trip; missing, corrupt and non-text
+  files give `null`; window state round-trip and rejection of nonsense; the
+  on-screen check for a restored position.
+- `npm test` runs `src/lib/*.test.ts` and `src/state.test.ts`, including
+  settings parsing (every invalid value falls back on its own), presets,
+  quick filter predicates, and a save-restart-restore cycle through the app
+  state with mocked IPC.

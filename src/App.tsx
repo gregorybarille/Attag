@@ -2,8 +2,10 @@ import { For, Show, createEffect, createMemo, createSignal, flush, onSettled, us
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { AppContext, createAppState } from "./state";
-import { COLUMNS } from "./lib/columns";
+import { AppContext, createAppState, logDetails, type LogEntry } from "./state";
+import { COLUMNS, COLUMN_BY_ID } from "./lib/columns";
+import { MISSING_FIELDS, quickFilterCount, type MissingField } from "./lib/filter";
+import type { Density, Theme } from "./lib/settings";
 import { FIELD_LABELS, current, displayValue, parseValue, sameValue, type Field, type Value } from "./lib/edits";
 import { Icon } from "./icons";
 import { Table } from "./Table";
@@ -14,10 +16,22 @@ import { parseMaxDim, parseQuality } from "./lib/cover";
 
 const isMac = navigator.userAgent.includes("Mac");
 const mod = isMac ? "⌘" : "Ctrl+";
+const alt = isMac ? "⌥" : "Alt+";
+const shift = isMac ? "⇧" : "Shift+";
 
 export function App() {
   const app = createAppState();
   const [dragging, setDragging] = createSignal(false);
+  const [shortcuts, setShortcuts] = createSignal(false);
+  const logFailures = createMemo(() => app.log().reduce((n, e) => n + e.failures.length, 0));
+  createEffect(
+    () => app.theme(),
+    (t) => {
+      const el = document.documentElement;
+      if (t === "system") delete el.dataset.theme;
+      else el.dataset.theme = t;
+    },
+  );
   const selectionHasEdits = createMemo(() => app.selectedInView().some((id) => app.pending[id]));
   let filterInput!: HTMLInputElement;
   let filterTimer: ReturnType<typeof setTimeout> | undefined;
@@ -27,6 +41,11 @@ export function App() {
       const cmd = isMac ? e.metaKey : e.ctrlKey;
       const key = e.key.toLowerCase();
       const inField = (e.target as HTMLElement).closest?.("input, textarea, select");
+      // The shortcut overlay is modal: only Esc and its own toggle act while it is open.
+      if (shortcuts() && e.key !== "Escape" && e.key !== "?" && !(cmd && e.key === "/")) {
+        if (cmd) e.preventDefault();
+        return;
+      }
       if (cmd && key === "o") {
         e.preventDefault();
         void app.openFiles();
@@ -48,8 +67,12 @@ export function App() {
         e.preventDefault();
         if (e.shiftKey) app.redo();
         else app.undo();
+      } else if ((e.key === "?" && !inField && !cmd) || (cmd && e.key === "/")) {
+        e.preventDefault();
+        setShortcuts((v) => !v);
       } else if (e.key === "Escape") {
-        if (app.coverPreview() != null) app.setCoverPreview(null);
+        if (shortcuts()) setShortcuts(false);
+        else if (app.coverPreview() != null) app.setCoverPreview(null);
         else app.setPanel(null);
       }
     };
@@ -120,11 +143,17 @@ export function App() {
               <Icon name="rename" />
             </button>
             <CoverMenu />
+            <button class={btn.icon} aria-label="Log" title="Log: results of each operation, with the files that failed" aria-pressed={app.panel() === "log" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "log" ? null : "log"))}>
+              <Icon name="log" />
+            </button>
             <button class={btn.icon} aria-label="History" title="History of saved changes" aria-pressed={app.panel() === "history" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "history" ? null : "history"))}>
               <Icon name="history" />
             </button>
             <button class={btn.icon} aria-label="Settings" title="Settings" aria-pressed={app.panel() === "settings" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "settings" ? null : "settings"))}>
               <Icon name="settings" />
+            </button>
+            <button class={btn.icon} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" onClick={() => setShortcuts(true)}>
+              <Icon name="keyboard" />
             </button>
           </div>
         </header>
@@ -145,12 +174,13 @@ export function App() {
               }}
             />
           </label>
+          <QuickFilterBar />
           <ColumnMenu />
           <span class="mx-1 h-5 w-px bg-border" />
           <button class={btn.icon} aria-label="Undo edit" title={`Undo edit (${mod}Z)`} disabled={app.history().undo.length === 0 || app.isWriting()} onClick={() => app.undo()}>
             <Icon name="undo" />
           </button>
-          <button class={btn.icon} aria-label="Redo edit" title={`Redo edit (${mod}⇧Z)`} disabled={app.history().redo.length === 0 || app.isWriting()} onClick={() => app.redo()}>
+          <button class={btn.icon} aria-label="Redo edit" title={`Redo edit (${mod}${shift}Z)`} disabled={app.history().redo.length === 0 || app.isWriting()} onClick={() => app.redo()}>
             <Icon name="redo" />
           </button>
           <button class={btn.ghost} disabled={!selectionHasEdits() || app.isWriting()} onClick={() => app.revertSelected()} title="Discard the unsaved edits of the selected rows">
@@ -180,8 +210,8 @@ export function App() {
               </div>
             </Show>
           </main>
-          <Show when={app.panel() === "errors"}>
-            <ErrorPanel />
+          <Show when={app.panel() === "log"}>
+            <LogPanel />
           </Show>
           <Show when={app.panel() === "history"}>
             <HistoryPanel />
@@ -201,6 +231,9 @@ export function App() {
         </div>
 
         <Show when={app.coverPreview()}>{(id) => <CoverPreview id={id()} />}</Show>
+        <Show when={shortcuts()}>
+          <ShortcutsOverlay onClose={() => setShortcuts(false)} />
+        </Show>
 
         <footer class="flex h-8 items-center gap-4 border-t bg-card px-5 text-xs text-muted-foreground">
           <span>
@@ -247,10 +280,10 @@ export function App() {
             )}
           </Show>
           <span class="ml-auto truncate">{app.message()}</span>
-          <Show when={app.errors().length > 0}>
-            <button class="flex items-center gap-1 rounded px-1.5 text-destructive hover:bg-accent" onClick={() => app.setPanel("errors")}>
+          <Show when={logFailures() > 0}>
+            <button class="flex items-center gap-1 rounded px-1.5 text-destructive hover:bg-accent" title="Files that failed, listed in the log" onClick={() => app.setPanel("log")}>
               <Icon name="alert" class="size-3.5" />
-              {app.errors().length} {app.errors().length === 1 ? "error" : "errors"}
+              {logFailures()} {logFailures() === 1 ? "error" : "errors"}
             </button>
           </Show>
         </footer>
@@ -284,36 +317,129 @@ function EmptyState() {
   );
 }
 
-function ColumnMenu() {
-  const app = useContext(AppContext);
+/** A dropdown that closes on Escape (without closing the side panel) and on a click outside. */
+function Dropdown(props: { label: string; button: (open: boolean, toggle: () => void) => unknown; width: string; children: (close: () => void) => unknown }) {
   const [open, setOpen] = createSignal(false);
   return (
     <div
       class="relative"
       onKeyDown={(e) => {
-        // Escape closes the open menu only, not the side panel too.
         if (e.key === "Escape" && open()) {
           e.stopPropagation();
           setOpen(false);
         }
       }}
     >
-      <button class={btn.outline} aria-expanded={open() ? "true" : "false"} aria-haspopup="true" onClick={() => setOpen((o) => !o)}>
-        <Icon name="columns" />
-        Columns
-      </button>
+      {props.button(open(), () => setOpen((o) => !o)) as never}
       <Show when={open()}>
         <div class="fixed inset-0 z-20" onClick={() => setOpen(false)} />
-        <div class="absolute right-0 z-30 mt-1 w-52 rounded-md border bg-popover p-1 shadow-lg">
-          <For each={COLUMNS}>
-            {(c) => (
-              <label class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-accent">
-                <input type="checkbox" class="accent-primary" checked={app.columnIds().includes(c.id)} onChange={() => app.toggleColumn(c.id)} />
-                {c.label}
-              </label>
+        <div class={["absolute right-0 z-30 mt-1 rounded-md border bg-popover p-1 shadow-lg", props.width]} role="group" aria-label={props.label}>
+          {props.children(() => setOpen(false)) as never}
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+function ColumnMenu() {
+  const app = useContext(AppContext);
+  const hidden = () => COLUMNS.filter((c) => !app.columnIds().includes(c.id));
+  const mini = "rounded p-0.5 text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/60 disabled:opacity-30";
+  return (
+    <Dropdown
+      label="Columns"
+      width="w-64"
+      button={(open, toggle) => (
+        <button class={btn.outline} aria-expanded={open ? "true" : "false"} aria-haspopup="true" onClick={toggle}>
+          <Icon name="columns" />
+          Columns
+        </button>
+      )}
+    >
+      {() => (
+        <>
+          <p class="px-2 pt-1 pb-1.5 text-[11px] text-muted-foreground">Shown, in order. Drag headers or use the arrows to move them.</p>
+          <For each={app.columnIds()}>
+            {(id, i) => (
+              <div class="flex items-center gap-1 rounded px-2 py-1 hover:bg-accent">
+                <label class="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                  <input type="checkbox" class="accent-primary" checked disabled={app.columnIds().length === 1} onChange={() => app.toggleColumn(id)} />
+                  <span class="truncate">{COLUMN_BY_ID[id].label}</span>
+                </label>
+                <button class={mini} aria-label={`Move ${COLUMN_BY_ID[id].label} left`} disabled={i() === 0} onClick={() => app.moveColumn(id, i() - 1)}>
+                  <Icon name="chevronUp" class="size-3.5" />
+                </button>
+                <button class={mini} aria-label={`Move ${COLUMN_BY_ID[id].label} right`} disabled={i() === app.columnIds().length - 1} onClick={() => app.moveColumn(id, i() + 1)}>
+                  <Icon name="chevronDown" class="size-3.5" />
+                </button>
+              </div>
             )}
           </For>
-        </div>
+          <Show when={hidden().length > 0}>
+            <div class="my-1 border-t" />
+            <For each={hidden()}>
+              {(c) => (
+                <label class="flex cursor-pointer items-center gap-2 rounded px-2 py-1 hover:bg-accent">
+                  <input type="checkbox" class="accent-primary" checked={false} onChange={() => app.toggleColumn(c.id)} />
+                  <span class="text-muted-foreground">{c.label}</span>
+                </label>
+              )}
+            </For>
+          </Show>
+          <div class="my-1 border-t" />
+          <button class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent" onClick={() => app.resetColumns()}>
+            <Icon name="refresh" />
+            Reset columns
+          </button>
+        </>
+      )}
+    </Dropdown>
+  );
+}
+
+/** Quick filters: combine with each other and with the text filter. */
+function QuickFilterBar() {
+  const app = useContext(AppContext);
+  const toggle = "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 whitespace-nowrap outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary/60 aria-pressed:border-primary/60 aria-pressed:bg-primary/15 aria-pressed:text-primary";
+  const missing = () => app.quick().missing;
+  const setMissing = (f: MissingField, on: boolean) =>
+    app.setQuick((q) => ({ ...q, missing: on ? [...q.missing, f] : q.missing.filter((x) => x !== f) }));
+  return (
+    <div class="flex items-center gap-1.5" role="group" aria-label="Quick filters">
+      <button class={toggle} aria-pressed={app.quick().noCover ? "true" : "false"} title="Show only files without cover art" onClick={() => app.setQuick((q) => ({ ...q, noCover: !q.noCover }))}>
+        No cover
+      </button>
+      <Dropdown
+        label="Missing tags"
+        width="w-48"
+        button={(open, t) => (
+          <button class={toggle} aria-pressed={missing().length ? "true" : "false"} aria-expanded={open ? "true" : "false"} aria-haspopup="true" title="Show only files missing a tag" onClick={t}>
+            {missing().length ? `Missing: ${missing().length === 1 ? MISSING_FIELDS.find((m) => m.field === missing()[0])!.label : missing().length}` : "Missing…"}
+            <Icon name="chevronDown" class="size-3.5" />
+          </button>
+        )}
+      >
+        {() => (
+          <>
+            <p class="px-2 pt-1 pb-1.5 text-[11px] text-muted-foreground">Files missing any of:</p>
+            <For each={MISSING_FIELDS}>
+              {(m) => (
+                <label class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-accent">
+                  <input type="checkbox" class="accent-primary" checked={missing().includes(m.field)} onChange={(e) => setMissing(m.field, e.currentTarget.checked)} />
+                  {m.label}
+                </label>
+              )}
+            </For>
+          </>
+        )}
+      </Dropdown>
+      <button class={toggle} aria-pressed={app.quick().unsaved ? "true" : "false"} title="Show only files with unsaved edits" onClick={() => app.setQuick((q) => ({ ...q, unsaved: !q.unsaved }))}>
+        Unsaved
+      </button>
+      <Show when={quickFilterCount(app.quick()) > 0}>
+        <button class={btn.icon} aria-label="Clear quick filters" title="Clear quick filters" onClick={() => app.setQuick({ noCover: false, missing: [], unsaved: false })}>
+          <Icon name="x" />
+        </button>
       </Show>
     </div>
   );
@@ -375,30 +501,94 @@ function CoverMenu() {
   );
 }
 
-function ErrorPanel() {
+/** Copies text; falls back to a hidden text area where the clipboard API is refused. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  }
+}
+
+/** Every finished operation of this session, newest first, with the files that failed. */
+function LogPanel() {
   const app = useContext(AppContext);
   return (
-    <aside class="flex w-96 min-h-0 flex-col border-l bg-card">
-      <div class="flex items-center justify-between border-b px-5 py-3">
-        <h2 class="text-base font-semibold">Import errors</h2>
-        <button class="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Close panel" title="Close (Esc)" onClick={() => app.setPanel(null)}>
-          <Icon name="x" />
+    <PanelShell title="Log" onClose={() => app.setPanel(null)} wide>
+      <div class="flex items-center gap-2 border-b px-5 py-2 text-xs text-muted-foreground">
+        <span class="flex-1">Results of this session's operations, newest first.</span>
+        <button class={btn.ghost} disabled={app.log().length === 0} onClick={() => app.clearLog()}>
+          Clear
         </button>
       </div>
-      <p class="border-b px-5 py-2 text-xs text-muted-foreground">
-        {app.errors().length} {app.errors().length === 1 ? "file was" : "files were"} not added. They stay untouched on disk.
-      </p>
-      <ul class="min-h-0 flex-1 overflow-auto">
-        <For each={app.errors()}>
-          {(e) => (
-            <li class="border-b px-5 py-2">
-              <div class="text-xs break-all">{e.path}</div>
-              <div class="mt-0.5 text-xs text-destructive">{e.reason}</div>
+      <Show when={app.log().length > 0} fallback={<p class="px-5 py-10 text-center text-muted-foreground">Nothing has run yet.</p>}>
+        <ul class="min-h-0 flex-1 overflow-auto">
+          <For each={app.log()}>{(e) => <LogItem entry={e} />}</For>
+        </ul>
+      </Show>
+    </PanelShell>
+  );
+}
+
+const SHOWN_FAILURES = 100;
+
+function LogItem(props: { entry: LogEntry }) {
+  const [copied, setCopied] = createSignal(false);
+  const [all, setAll] = createSignal(false);
+  const failures = () => (all() ? props.entry.failures : props.entry.failures.slice(0, SHOWN_FAILURES));
+  return (
+    <li class="border-b px-5 py-2.5">
+      <div class="flex items-start gap-2">
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-2">
+            <span class="font-medium">{props.entry.label}</span>
+            <span class="text-xs text-muted-foreground">{new Date(props.entry.time).toLocaleTimeString()}</span>
+          </div>
+          <div class={["mt-0.5 text-xs", props.entry.failures.length ? "text-destructive" : "text-muted-foreground"]}>{props.entry.text}</div>
+        </div>
+        <button
+          class={btn.ghost}
+          title="Copy the result and every failure as text"
+          onClick={() =>
+            void copyText(logDetails(props.entry)).then((ok) => {
+              setCopied(ok);
+              setTimeout(() => setCopied(false), 1500);
+            })
+          }
+        >
+          <Icon name={copied() ? "check" : "copy"} />
+          {copied() ? "Copied" : "Copy details"}
+        </button>
+      </div>
+      <Show when={props.entry.failures.length > 0}>
+        <ul class="mt-2 space-y-1.5 rounded-md border bg-background px-3 py-2">
+          <For each={failures()}>
+            {(f) => (
+              <li>
+                <div class="text-xs break-all">{f.path}</div>
+                <div class="text-xs text-destructive">{f.message}</div>
+              </li>
+            )}
+          </For>
+          <Show when={!all() && props.entry.failures.length > SHOWN_FAILURES}>
+            <li>
+              <button class="text-xs text-primary hover:underline" onClick={() => setAll(true)}>
+                Show all {props.entry.failures.length}
+              </button>
             </li>
-          )}
-        </For>
-      </ul>
-    </aside>
+          </Show>
+        </ul>
+      </Show>
+    </li>
   );
 }
 
@@ -528,14 +718,31 @@ function SettingsPanel() {
   const app = useContext(AppContext);
   return (
     <PanelShell title="Settings" onClose={() => app.setPanel(null)}>
-      <div class="px-5 py-4">
+      <div class="min-h-0 flex-1 overflow-auto px-5 py-4">
+        <section class="mb-5 flex gap-4 border-b pb-4">
+          <label class="block flex-1 text-xs text-muted-foreground">
+            Theme
+            <select class="mt-1 h-8 w-full rounded-md border bg-background px-2 text-foreground outline-none focus:ring-2 focus:ring-primary/30" value={app.theme()} onChange={(e) => app.setTheme(e.currentTarget.value as Theme)}>
+              <option value="system">Follow the system</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+          <label class="block flex-1 text-xs text-muted-foreground">
+            Row density
+            <select class="mt-1 h-8 w-full rounded-md border bg-background px-2 text-foreground outline-none focus:ring-2 focus:ring-primary/30" value={app.density()} onChange={(e) => app.setDensity(e.currentTarget.value as Density)}>
+              <option value="compact">Compact</option>
+              <option value="comfortable">Comfortable</option>
+            </select>
+          </label>
+        </section>
         <label class="flex cursor-pointer items-start gap-3">
           <input type="checkbox" class="mt-0.5 accent-primary" checked={app.safeMode()} onChange={(e) => app.setSafeMode(e.currentTarget.checked)} />
           <span>
             <span class="block font-medium">Safe mode</span>
             <span class="mt-0.5 block text-xs text-muted-foreground">
               Write each file to a temporary copy in the same folder, then replace the original. Slower; protects a file if the
-              app stops mid-write. Resets when the app restarts.
+              app stops mid-write.
             </span>
           </span>
         </label>
@@ -617,5 +824,69 @@ function CoverSettings() {
       </div>
       <p class="mt-2 text-xs text-muted-foreground">A JPEG or PNG within the size is embedded as is; anything else is resized and saved as JPEG.</p>
     </section>
+  );
+}
+
+const SHORTCUTS: [string, string][] = [
+  [`${mod}O`, "Open files"],
+  [`${mod}S`, "Save all edits (commits an open cell editor first)"],
+  [`${mod}Z`, "Undo edit"],
+  [`${mod}${shift}Z`, "Redo edit"],
+  [`${mod}F`, "Focus the filter"],
+  [`${mod}A`, "Select all rows in view"],
+  ["↑ ↓  PgUp PgDn  Home End", `Move the row cursor (${shift.replace("+", "")} extends the selection)`],
+  ["Space", "Add or remove the cursor row from the selection"],
+  ["F2 or Enter", "Edit the active cell"],
+  [`Tab / ${shift}Tab`, "In a cell editor: commit and move to the next / previous cell"],
+  [`${shift}Enter`, "Show the cursor row's cover"],
+  ["Enter or Space on a header", "Sort by that column"],
+  [`${alt}← ${alt}→ on a header`, "Make the column narrower / wider"],
+  [`${alt}${shift}← ${alt}${shift}→ on a header`, "Move the column"],
+  ["Esc", "Cancel the edit, close a menu, the preview or the side panel"],
+  [`? or ${mod}/`, "Show this list"],
+];
+
+function ShortcutsOverlay(props: { onClose: () => void }) {
+  let close!: HTMLButtonElement;
+  onSettled(() => {
+    const before = document.activeElement as HTMLElement | null;
+    close.focus();
+    return () => before?.focus();
+  });
+  return (
+    <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-8" onClick={() => props.onClose()}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="shortcuts-title"
+        class="flex max-h-full w-[36rem] flex-col overflow-hidden rounded-lg border bg-card shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          // The close button is the only control: Tab stays on it rather than leaving the dialog.
+          if (e.key === "Tab") {
+            e.preventDefault();
+            close.focus();
+          }
+        }}
+      >
+        <div class="flex items-center justify-between border-b px-5 py-3">
+          <h2 id="shortcuts-title" class="text-base font-semibold">Keyboard shortcuts</h2>
+          <button ref={close} class="rounded p-1 text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/60" aria-label="Close" title="Close (Esc)" onClick={() => props.onClose()}>
+            <Icon name="x" />
+          </button>
+        </div>
+        <dl class="min-h-0 overflow-auto px-5 py-3 text-xs">
+          <For each={SHORTCUTS}>
+            {([keys, what]) => (
+              <div class="flex gap-4 border-b border-border/50 py-1.5 last:border-0">
+                <dt class="w-52 shrink-0 font-medium text-foreground">{keys}</dt>
+                <dd class="text-muted-foreground">{what}</dd>
+              </div>
+            )}
+          </For>
+        </dl>
+        <p class="border-t px-5 py-2.5 text-xs text-muted-foreground">Tab moves through every button and field; menus open with Enter and close with Esc.</p>
+      </div>
+    </div>
   );
 }

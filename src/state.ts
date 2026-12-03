@@ -1,15 +1,16 @@
-import { createContext, createMemo, createSignal, createStore } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, createStore } from "solid-js";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import type {
-  AppError, CoverItem, FieldEdit, FileError, FileResult, ImportError, ImportEvent, ImportSummary, OperationInfo, RenameRule, SaveItem, SearchEvent, SearchSummary, TaskEvent, TaskSummary, Track, TrackId,
+  AppError, CoverItem, FieldEdit, FileError, FileResult, ImportEvent, ImportSummary, OperationInfo, RenameRule, SaveItem, SearchEvent, SearchSummary, TaskEvent, TaskSummary, Track, TrackId,
 } from "./types";
 import { COLUMN_BY_ID, DEFAULT_VISIBLE, type Column, type ColumnId } from "./lib/columns";
+import { DEFAULT_SETTINGS, MAX_WIDTH, MIN_WIDTH, parseSettings, type Density, type Preset, type Settings, type Theme } from "./lib/settings";
 import {
   applyChanges, countEdits, forgetRows, makeChanges, record, redoStep, revertChanges, undoStep,
   type Change, type Field, type History, type Pending, type Value,
 } from "./lib/edits";
-import { filterRows } from "./lib/filter";
+import { NO_QUICK_FILTERS, filterRows, quickFilter, type QuickFilters } from "./lib/filter";
 import { DEFAULT_PHRASES } from "./lib/rename";
 import { clickSelect, type Selection } from "./lib/selection";
 import { sortRows, type SortState } from "./lib/sort";
@@ -42,11 +43,28 @@ async function streamed<E extends { kind: string }, S>(
   return Promise.race([finished, new Promise<S>((r) => setTimeout(() => r(reply), 3000))]);
 }
 
-export type Panel = "errors" | "history" | "settings" | "rename" | "cover";
+export type Panel = "log" | "history" | "settings" | "rename" | "cover";
+
+/** One finished operation in the log panel, with the files that failed. */
+export interface LogEntry {
+  id: number;
+  time: number;
+  label: string;
+  text: string;
+  failures: { path: string; message: string }[];
+}
+/** The log keeps the newest entries only. */
+const LOG_LIMIT = 200;
+
+/** Plain text of a log entry, for "Copy details". */
+export function logDetails(e: LogEntry): string {
+  const lines = [`${new Date(e.time).toLocaleString()}  ${e.label}`, e.text];
+  for (const f of e.failures) lines.push(`${f.path}\n  ${f.message}`);
+  return lines.join("\n");
+}
 
 export function createAppState() {
   const [tracks, setTracks] = createSignal<Track[]>([]);
-  const [errors, setErrors] = createSignal<ImportError[]>([]);
   // `found` counts files seen while folders are still being walked.
   const [progress, setProgress] = createSignal<{ label: string; done: number; total: number; found?: number } | null>(null);
   const [message, setMessage] = createSignal("");
@@ -71,10 +89,25 @@ export function createAppState() {
   const [coverQuality, setCoverQuality] = createSignal(85);
   // The row whose cover the preview shows.
   const [coverPreview, setCoverPreview] = createSignal<TrackId | null>(null);
+  const [theme, setTheme] = createSignal<Theme>(DEFAULT_SETTINGS.theme);
+  const [density, setDensity] = createSignal<Density>(DEFAULT_SETTINGS.density);
+  const [widths, setWidths] = createSignal<Partial<Record<ColumnId, number>>>({});
+  const [lastFolder, setLastFolder] = createSignal<string | null>(null);
+  const [presets, setPresets] = createSignal<Preset[]>([]);
+  const [quick, setQuick] = createSignal<QuickFilters>(NO_QUICK_FILTERS);
+  const [log, setLog] = createSignal<LogEntry[]>([]);
+  let logId = 0;
 
   const columns = createMemo<Column[]>(() => columnIds().map((id) => COLUMN_BY_ID[id]));
   // Sort and filter use the values on disk, so editing a cell never moves rows.
-  const view = createMemo(() => sortRows(filterRows(tracks(), query(), columns()), sort()));
+  const view = createMemo(() => {
+    const q = quick();
+    const rows = filterRows(tracks(), query(), columns());
+    const active = q.noCover || q.missing.length > 0 || q.unsaved;
+    // Pending edits are read only for the Unsaved filter, so other filters do not track every row's edits.
+    const kept = active ? rows.filter((t) => quickFilter(t, q, q.unsaved && !!pending[t.id])) : rows;
+    return sortRows(kept, sort());
+  });
   // Actions apply to what the user can see: selected rows hidden by the filter are left alone.
   const selectedInView = createMemo(() => {
     const ids = selection().ids;
@@ -89,24 +122,75 @@ export function createAppState() {
 
   // Batches can arrive faster than frames; append at most once per frame.
   let pendingTracks: Track[] = [];
-  let pendingErrors: ImportError[] = [];
   let frame = 0;
   function flushPending() {
     frame = 0;
     const tracksIn = pendingTracks;
-    const errorsIn = pendingErrors;
     pendingTracks = [];
-    pendingErrors = [];
     if (tracksIn.length) setTracks((t) => t.concat(tracksIn));
-    if (errorsIn.length || (tracksIn.length && errors().length)) {
-      // A file listed again replaces its old entry; a file that now imports drops it.
-      const gone = new Set([...errorsIn.map((e) => e.path), ...tracksIn.map((t) => t.path)]);
-      setErrors((old) => old.filter((e) => !gone.has(e.path)).concat(errorsIn));
-    }
   }
 
   // The frontend starts empty, so Rust must too (a webview reload keeps the Rust session).
   invoke("clear_tracks").catch((e) => setMessage(errorMessage(e)));
+
+  // Settings ----------------------------------------------------------------
+
+  function applySettings(st: Settings) {
+    setTheme(st.theme);
+    setDensity(st.density);
+    setColumnIds(st.columns);
+    setWidths(st.widths);
+    setSort(st.sort ? { column: COLUMN_BY_ID[st.sort.column], dir: st.sort.dir } : null);
+    setLastFolder(st.lastFolder);
+    setSafeMode(st.safeMode);
+    setCoverMaxDim(st.coverMaxDim);
+    setCoverQuality(st.coverQuality);
+    setPortableWarnings(st.portableWarnings);
+    setCleanupPhrases(st.cleanupPhrases);
+    setPresets(st.presets);
+  }
+  const currentSettings = (): Settings => {
+    const so = sort();
+    return {
+      theme: theme(), density: density(), columns: columnIds(), widths: widths(),
+      sort: so ? { column: so.column.id, dir: so.dir } : null, lastFolder: lastFolder(), safeMode: safeMode(),
+      coverMaxDim: coverMaxDim(), coverQuality: coverQuality(), portableWarnings: portableWarnings(),
+      cleanupPhrases: cleanupPhrases(), presets: presets(),
+    };
+  };
+  // Nothing is saved before the saved settings are applied, so defaults never overwrite them.
+  // If the file could not be read at all, nothing is saved this session: it may hold the real settings.
+  const [settingsReady, setSettingsReady] = createSignal(false);
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  // The settings as on disk; a change back to them cancels a pending save.
+  let lastSaved = "";
+  const settingsLoaded = invoke<unknown>("settings_load").then(
+    (raw) => {
+      const st = parseSettings(raw);
+      applySettings(st);
+      lastSaved = JSON.stringify(st);
+      setSettingsReady(true);
+    },
+    (e) => {
+      applySettings(parseSettings(null));
+      setMessage(`Using default settings; changes are not saved this session. ${errorMessage(e)}`);
+    },
+  );
+  createEffect(
+    () => (settingsReady() ? JSON.stringify(currentSettings()) : ""),
+    (json) => {
+      clearTimeout(saveTimer);
+      if (!json || json === lastSaved) return;
+      saveTimer = setTimeout(() => {
+        lastSaved = json;
+        invoke("settings_save", { settings: JSON.parse(json) }).catch((e) => setMessage(errorMessage(e)));
+      }, 300);
+    },
+  );
+
+  function addLog(label: string, text: string, failures: LogEntry["failures"]) {
+    setLog((l) => [{ id: ++logId, time: Date.now(), label, text, failures }, ...l].slice(0, LOG_LIMIT));
+  }
 
   // One long task at a time (Rust enforces it too). Drops during a task are queued.
   let busy = false;
@@ -128,6 +212,7 @@ export function createAppState() {
     // Late channel messages still apply, but progress belongs to this task only while it runs.
     let active = true;
     let summary: S | null = null;
+    const failures: LogEntry["failures"] = [];
     try {
       summary = await streamed<E, S>(cmd, args, (e) => {
         if (e.kind === "scanning") {
@@ -136,12 +221,21 @@ export function createAppState() {
           if (active) setProgress({ label, done: 0, total: e.total });
         } else if (e.kind === "batch") {
           if (active) setProgress((p) => ({ label, done: e.done, total: p?.total ?? e.done }));
+          if ("errors" in e) for (const f of e.errors) failures.push({ path: f.path, message: f.reason });
+          if ("results" in e) {
+            for (const r of e.results) {
+              if (r.error) failures.push({ path: r.track?.path ?? byId().get(r.id)?.path ?? `row ${r.id}`, message: r.error.message });
+            }
+          }
           onBatch(e as Extract<E, { kind: "batch" }>);
         }
       });
-      setMessage(describe(summary, ((performance.now() - started) / 1000).toFixed(2)));
+      const text = describe(summary, ((performance.now() - started) / 1000).toFixed(2));
+      setMessage(text);
+      addLog(label, text, failures);
     } catch (e) {
       setMessage(errorMessage(e));
+      addLog(label, `Failed: ${errorMessage(e)}`, failures);
     } finally {
       active = false;
       cancelAnimationFrame(frame);
@@ -169,7 +263,6 @@ export function createAppState() {
       { paths },
       (e) => {
         pendingTracks.push(...e.tracks);
-        pendingErrors.push(...e.errors);
         if (!frame) frame = requestAnimationFrame(flushPending);
       },
       (s, secs) => {
@@ -257,7 +350,7 @@ export function createAppState() {
   }
 
   return {
-    tracks, errors, progress, message, query, setQuery, sort, columns, columnIds, view, byId,
+    tracks, progress, message, query, setQuery, sort, columns, columnIds, view, byId,
     selection, selectedInView, cursor, activeColumn, setActiveColumn, panel, setPanel,
     pending, history, rowErrors, editing, setEditing, safeMode, setSafeMode, operations, unsaved, changedOnDisk,
     failedRows, portableWarnings, setPortableWarnings, cleanupPhrases, setCleanupPhrases,
@@ -270,16 +363,24 @@ export function createAppState() {
 
     importPaths,
     async openFiles() {
-      const picked = await open({ multiple: true, filters: [{ name: "Audio", extensions: AUDIO_EXTENSIONS }] }).catch(
+      await settingsLoaded;
+      const picked = await open({ multiple: true, defaultPath: lastFolder() ?? undefined, filters: [{ name: "Audio", extensions: AUDIO_EXTENSIONS }] }).catch(
         (e) => void setMessage(`Could not open the dialog: ${errorMessage(e)}`),
       );
-      if (picked) await importPaths(picked);
+      if (picked?.length) {
+        setLastFolder(parentOf(picked[0]));
+        await importPaths(picked);
+      }
     },
     async openFolder() {
-      const picked = await open({ multiple: true, directory: true }).catch(
+      await settingsLoaded;
+      const picked = await open({ multiple: true, directory: true, defaultPath: lastFolder() ?? undefined }).catch(
         (e) => void setMessage(`Could not open the dialog: ${errorMessage(e)}`),
       );
-      if (picked) await importPaths(picked);
+      if (picked?.length) {
+        setLastFolder(parentOf(picked[0]));
+        await importPaths(picked);
+      }
     },
     cancelTask() {
       queued = [];
@@ -287,7 +388,31 @@ export function createAppState() {
     },
 
     toggleColumn(id: ColumnId) {
-      setColumnIds((ids) => (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]));
+      // The last visible column stays: an empty table could not be brought back from its header.
+      setColumnIds((ids) => (ids.includes(id) ? (ids.length > 1 ? ids.filter((x) => x !== id) : ids) : [...ids, id]));
+    },
+    /** Moves a visible column to position `to` (in the visible order). */
+    moveColumn(id: ColumnId, to: number) {
+      setColumnIds((ids) => {
+        const from = ids.indexOf(id);
+        const at = Math.max(0, Math.min(ids.length - 1, to));
+        if (from < 0 || from === at) return ids;
+        const next = ids.filter((x) => x !== id);
+        next.splice(at, 0, id);
+        return next;
+      });
+    },
+    widths,
+    setColumnWidth(id: ColumnId, w: number) {
+      setWidths((ws) => ({ ...ws, [id]: Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(w))) }));
+    },
+    resetColumns() {
+      setColumnIds(DEFAULT_VISIBLE);
+      setWidths({});
+    },
+    theme, setTheme, density, setDensity, presets, setPresets, quick, setQuick, log, settingsLoaded,
+    clearLog() {
+      setLog([]);
     },
     sortBy(column: Column) {
       setSort((s) => ({ column, dir: s?.column.id === column.id && s.dir === "asc" ? "desc" : "asc" }));
@@ -461,7 +586,7 @@ export function createAppState() {
     async setCoverFromFile() {
       const ids = selectedInView();
       if (busy || !ids.length) return;
-      const path = await open({ multiple: false, filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg"] }] }).catch(
+      const path = await open({ multiple: false, defaultPath: lastFolder() ?? undefined, filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg"] }] }).catch(
         (e) => void setMessage(`Could not open the dialog: ${errorMessage(e)}`),
       );
       if (typeof path === "string") await writeCovers([{ ids, source: { kind: "file", path } }]);
@@ -510,13 +635,19 @@ export function createAppState() {
       await invoke("clear_tracks");
       forget(new Set(tracks().map((t) => t.id)));
       setTracks([]);
-      setErrors([]);
       setSelection({ ids: new Set(), anchor: null });
       setCursor(null);
       setEditing(null);
       setMessage("");
     },
   };
+}
+
+/** The folder holding a picked path, for the next dialog. Paths are POSIX (macOS and Linux only). */
+export function parentOf(path: string): string {
+  const trimmed = path.replace(/\/+$/, "");
+  const i = trimmed.lastIndexOf("/");
+  return i > 0 ? trimmed.slice(0, i) : "/";
 }
 
 export type AppState = ReturnType<typeof createAppState>;

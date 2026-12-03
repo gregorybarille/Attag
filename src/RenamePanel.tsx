@@ -8,6 +8,7 @@ import { cleanupPattern, nextSeq, tagResults } from "./lib/rename";
 import { diff } from "./lib/diff";
 import { visibleRange } from "./lib/virtual";
 import { PanelShell, btn } from "./ui";
+import { MAX_PRESET_NAME, deletePreset, presetNameError, savePreset, type PresetRule } from "./lib/settings";
 
 const TARGETS: [RenameTarget, string][] = [
   ["file_name", "File name"], ["title", "Title"], ["artists", "Artist"], ["album", "Album"],
@@ -133,6 +134,19 @@ export function RenamePanel() {
     return !!p && !stale() && !p.error && conflicts() === 0 && p.changed > 0 && !app.isBusy();
   };
 
+  function loadRule(r: PresetRule) {
+    setTarget(r.target);
+    setMode(r.target !== "file_name" && r.mode === "pattern" ? "replace_text" : r.mode);
+    setFind(r.find);
+    setReplace(r.replace);
+    setRegex(r.regex);
+    setCaseSensitive(r.case_sensitive);
+    setTrim(r.trim);
+    setCollapse(r.collapse_spaces);
+    setCaseTransform(r.case);
+    setDedupe(r.dedupe);
+  }
+
   function chooseTarget(t: RenameTarget) {
     setTarget(t);
     if (t !== "file_name" && mode() === "pattern") setMode("replace_text");
@@ -193,6 +207,13 @@ export function RenamePanel() {
     <PanelShell title="Power Rename" onClose={() => app.setPanel(null)} wide>
       <form class="flex min-h-0 flex-1 flex-col" onSubmit={apply} novalidate>
         <div class="max-h-[55%] shrink-0 space-y-3 overflow-auto border-b px-5 py-4">
+          <Presets
+            current={() => {
+              const { portable_warnings: _, ...r } = rule();
+              return r;
+            }}
+            onLoad={loadRule}
+          />
           <p class="text-xs text-muted-foreground">
             {app.selectedInView().length ? `${ids().length} selected files.` : `All ${ids().length} files in the view (nothing selected).`}
           </p>
@@ -393,6 +414,107 @@ function PreviewRow(props: { row: RenameRow; top: number; parseError?: string })
           <span class={["shrink-0 truncate", conflict() ? "text-destructive" : "text-warning"]}>{conflict() ?? warning()}</span>
         </Show>
       </div>
+    </div>
+  );
+}
+
+/** Saved rules: load one into the form, save the form under a name, delete one. Kept between launches. */
+function Presets(props: { current: () => PresetRule; onLoad: (r: PresetRule) => void }) {
+  const app = useContext(AppContext);
+  const [chosen, setChosen] = createSignal("");
+  const [naming, setNaming] = createSignal(false);
+  const [name, setName] = createSignal("");
+  const [touched, setTouched] = createSignal(false);
+  const error = () => (touched() ? presetNameError(name()) : null);
+  const replaces = () => app.presets().some((p) => p.name === name().trim());
+  const save = () => {
+    setTouched(true);
+    if (presetNameError(name())) return;
+    app.setPresets((ps) => savePreset(ps, name(), props.current()));
+    setChosen(name().trim());
+    setNaming(false);
+  };
+  return (
+    <div class="rounded-md border bg-background/50 px-3 py-2.5">
+      <div class="flex items-end gap-2">
+        <label class="block min-w-0 flex-1">
+          <span class={labelText}>Preset</span>
+          <select
+            class={[field, fieldOk]}
+            value={chosen()}
+            onChange={(e) => {
+              const p = app.presets().find((x) => x.name === e.currentTarget.value);
+              setChosen(e.currentTarget.value);
+              if (p) props.onLoad(p.rule);
+            }}
+          >
+            <option value="">{app.presets().length ? "Load a preset…" : "No presets saved"}</option>
+            <For each={app.presets()}>{(p) => <option value={p.name}>{p.name}</option>}</For>
+          </select>
+        </label>
+        <button
+          type="button"
+          class={btn.outline}
+          onClick={() => {
+            setName(chosen());
+            setTouched(false);
+            setNaming((v) => !v);
+          }}
+        >
+          Save as…
+        </button>
+        <button
+          type="button"
+          class={btn.ghost}
+          disabled={!chosen()}
+          title="Delete the chosen preset"
+          onClick={async () => {
+            const n = chosen();
+            const ok = await confirm(`Delete the preset “${n}”?`, { title: "Delete preset", kind: "warning", okLabel: "Delete", cancelLabel: "Cancel" }).catch(() => false);
+            if (!ok) return;
+            app.setPresets((ps) => deletePreset(ps, n));
+            setChosen("");
+          }}
+        >
+          Delete
+        </button>
+      </div>
+      <Show when={naming()}>
+        <div class="mt-2 flex items-start gap-2">
+          <label class="block min-w-0 flex-1">
+            <span class="sr-only">Preset name</span>
+            <input
+              class={[field, error() ? fieldBad : fieldOk]}
+              placeholder="Name for this rule"
+              maxlength={MAX_PRESET_NAME + 20}
+              value={name()}
+              aria-invalid={error() ? "true" : "false"}
+              ref={(el) => queueMicrotask(() => el.focus())}
+              onInput={(e) => setName(e.currentTarget.value)}
+              onBlur={() => setTouched(true)}
+              onKeyDown={(e) => {
+                // Enter saves the preset; it must not submit the rename form around it.
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  save();
+                } else if (e.key === "Escape") {
+                  e.stopPropagation();
+                  setNaming(false);
+                }
+              }}
+            />
+            <Show when={error()}>
+              <span role="alert" class="mt-1 block text-xs text-destructive">{error()}</span>
+            </Show>
+            <Show when={!error() && replaces()}>
+              <span class="mt-1 block text-xs text-muted-foreground">Replaces the saved preset with this name.</span>
+            </Show>
+          </label>
+          <button type="button" class={btn.primary} onClick={save}>
+            Save
+          </button>
+        </div>
+      </Show>
     </div>
   );
 }

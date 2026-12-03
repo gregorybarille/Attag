@@ -10,6 +10,7 @@ pub mod save;
 pub mod scan;
 pub mod search;
 pub mod session;
+pub mod settings;
 pub mod write;
 
 pub fn run() {
@@ -31,6 +32,14 @@ pub fn run() {
                 });
             if let Err(e) = opened {
                 eprintln!("Attag: writes will not be logged ({e})");
+            }
+            if let Ok(dir) = app.path().app_config_dir() {
+                restore_window(app, &dir.join("window.json"));
+                let _ = app.state::<commands::AppState>().config.set(dir);
+            }
+            // The window starts hidden so a restored size does not flash; it is shown whatever happens.
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
             }
             if let Ok(dir) = app.path().app_cache_dir() {
                 crate::cover::clean_undo(&dir);
@@ -83,10 +92,95 @@ pub fn run() {
             commands::cover_search,
             commands::cover_search_cancel,
             commands::cover_write,
+            commands::settings_load,
+            commands::settings_save,
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!())
+        .map(|app| {
+            // Saved when the window is asked to close and when the app quits (Cmd+Q sends no close request).
+            app.run(|handle, event| {
+                use tauri::Manager;
+                let closing = matches!(
+                    event,
+                    tauri::RunEvent::ExitRequested { .. }
+                        | tauri::RunEvent::Exit
+                        | tauri::RunEvent::WindowEvent {
+                            event: tauri::WindowEvent::CloseRequested { .. },
+                            ..
+                        }
+                );
+                if let (true, Some(w), Ok(dir)) = (
+                    closing,
+                    handle.get_webview_window("main"),
+                    handle.path().app_config_dir(),
+                ) {
+                    remember_window(&w, &dir.join("window.json"));
+                }
+            })
+        });
     if let Err(e) = result {
         eprintln!("Attag failed to start: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Puts the window back where it was left, if that place is still on a screen.
+fn restore_window(app: &tauri::App, path: &std::path::Path) {
+    use tauri::Manager;
+    let (Some(w), Some(saved)) = (app.get_webview_window("main"), settings::load_window(path))
+    else {
+        return;
+    };
+    let screens: Vec<_> = w
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            let s = m.scale_factor();
+            let (p, z) = (m.position(), m.size());
+            (
+                p.x as f64 / s,
+                p.y as f64 / s,
+                z.width as f64 / s,
+                z.height as f64 / s,
+            )
+        })
+        .collect();
+    let (width, height, at) = settings::fit(&saved, &screens);
+    let _ = w.set_size(tauri::LogicalSize::new(width, height));
+    match at {
+        Some((x, y)) => drop(w.set_position(tauri::LogicalPosition::new(x, y))),
+        None => drop(w.center()),
+    }
+    if saved.maximized {
+        let _ = w.maximize();
+    }
+}
+
+/// Saves the window's size and position. A maximized window keeps the size
+/// it had before (if one was saved), so un-maximizing after a relaunch restores it.
+fn remember_window<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>, path: &std::path::Path) {
+    let maximized = w.is_maximized().unwrap_or(false);
+    let s = w.scale_factor().unwrap_or(1.0);
+    let current = match (w.inner_size(), w.outer_position()) {
+        (Ok(size), Ok(pos)) => Some(settings::WindowState {
+            width: size.width as f64 / s,
+            height: size.height as f64 / s,
+            x: pos.x as f64 / s,
+            y: pos.y as f64 / s,
+            maximized,
+        }),
+        _ => None,
+    };
+    let state = match (maximized, settings::load_window(path)) {
+        (true, Some(before)) => Some(settings::WindowState {
+            maximized: true,
+            ..before
+        }),
+        _ => current,
+    };
+    // A window already torn down at exit can report 0x0: never overwrite a good file with that.
+    if let Some(state) = state.filter(|s| s.width >= 200.0 && s.height >= 150.0) {
+        let _ = settings::save_window(path, &state);
     }
 }
