@@ -2,7 +2,7 @@ import { createContext, createMemo, createSignal, createStore } from "solid-js";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import type {
-  AppError, FieldEdit, FileError, FileResult, ImportError, ImportEvent, ImportSummary, OperationInfo, SaveItem,
+  AppError, FieldEdit, FileError, FileResult, ImportError, ImportEvent, ImportSummary, OperationInfo, RenameRule, SaveItem,
   TaskEvent, TaskSummary, Track, TrackId,
 } from "./types";
 import { COLUMN_BY_ID, DEFAULT_VISIBLE, type Column, type ColumnId } from "./lib/columns";
@@ -11,6 +11,7 @@ import {
   type Change, type Field, type History, type Pending, type Value,
 } from "./lib/edits";
 import { filterRows } from "./lib/filter";
+import { DEFAULT_PHRASES } from "./lib/rename";
 import { clickSelect, type Selection } from "./lib/selection";
 import { sortRows, type SortState } from "./lib/sort";
 
@@ -42,7 +43,7 @@ async function streamed<E extends { kind: string }, S>(
   return Promise.race([finished, new Promise<S>((r) => setTimeout(() => r(reply), 3000))]);
 }
 
-export type Panel = "errors" | "history" | "settings";
+export type Panel = "errors" | "history" | "settings" | "rename";
 
 export function createAppState() {
   const [tracks, setTracks] = createSignal<Track[]>([]);
@@ -65,6 +66,8 @@ export function createAppState() {
   const [editing, setEditing] = createSignal<{ id: TrackId; column: ColumnId } | null>(null);
   const [safeMode, setSafeMode] = createSignal(false);
   const [operations, setOperations] = createSignal<OperationInfo[]>([]);
+  const [portableWarnings, setPortableWarnings] = createSignal(true);
+  const [cleanupPhrases, setCleanupPhrases] = createSignal<string[]>(DEFAULT_PHRASES);
 
   const columns = createMemo<Column[]>(() => columnIds().map((id) => COLUMN_BY_ID[id]));
   // Sort and filter use the values on disk, so editing a cell never moves rows.
@@ -173,8 +176,11 @@ export function createAppState() {
     );
   }
 
-  /** Replaces rows that were written or re-read, and records per-row errors. */
-  function applyResults(results: FileResult[], saved: boolean) {
+  /**
+   * Replaces rows that were written, re-read or renamed, and records per-row errors.
+   * A rename re-reads nothing: it clears only an earlier rename error of its rows.
+   */
+  function applyResults(results: FileResult[], saved: boolean, keepErrors = false) {
     const updated = new Map<TrackId, Track>();
     for (const r of results) if (r.id && r.track) updated.set(r.id, r.track);
     if (updated.size) setTracks((ts) => ts.map((t) => updated.get(t.id) ?? t));
@@ -182,7 +188,7 @@ export function createAppState() {
       for (const r of results) {
         if (!r.id) continue;
         if (r.error) d[r.id] = r.error;
-        else delete d[r.id];
+        else if (!keepErrors || d[r.id]?.kind === "Rename") delete d[r.id];
       }
     });
     if (saved) {
@@ -233,7 +239,7 @@ export function createAppState() {
     tracks, errors, progress, message, query, setQuery, sort, columns, columnIds, view, byId,
     selection, selectedInView, cursor, activeColumn, setActiveColumn, panel, setPanel,
     pending, history, rowErrors, editing, setEditing, safeMode, setSafeMode, operations, unsaved, changedOnDisk,
-    failedRows,
+    failedRows, portableWarnings, setPortableWarnings, cleanupPhrases, setCleanupPhrases,
     isBusy: () => progress() !== null,
     isWriting: () => {
       const p = progress();
@@ -323,6 +329,15 @@ export function createAppState() {
       const rows = ids.map((id) => byId().get(id)).filter((t): t is Track => !!t);
       step(Object.entries(values).flatMap(([f, v]) => makeChanges(rows, pending, f as Field, v as Value)));
     },
+    /** Sets a value per row as one undo step (Power Rename on a tag field). */
+    editEach(field: Field, values: ReadonlyMap<TrackId, Value>) {
+      if (writing) return;
+      const all = byId();
+      step([...values].flatMap(([id, v]) => {
+        const t = all.get(id);
+        return t ? makeChanges([t], pending, field, v) : [];
+      }));
+    },
     undo() {
       if (writing) return;
       const { history: h, step: s } = undoStep(history());
@@ -372,16 +387,38 @@ export function createAppState() {
     },
     async undoOperation(id: number) {
       if (busy) return;
+      const rename = operations().find((o) => o.id === id)?.kind === "rename";
       setEditing(null);
       writing = true;
       await runTask<TaskEvent, TaskSummary>(
         "Undoing",
         "undo_operation",
         { id, safe: safeMode() },
-        (e) => applyResults(e.results, false),
+        // Undoing a rename re-reads no tags, so it keeps the rows' other errors.
+        (e) => applyResults(e.results, false, rename),
         (s, secs) => {
-          const failed = s.failed ? `, ${s.failed} skipped (changed since the save, see the marked rows)` : "";
+          const failed = s.failed ? `, ${s.failed} skipped (changed since, see the marked rows)` : "";
           return `Undone: ${plural(s.succeeded, "file", "files")} restored${failed} in ${secs} s.`;
+        },
+      );
+      await refreshHistory();
+    },
+    /**
+     * Apply rename: Rust recomputes the rule for `ids` and renames the files on disk.
+     * `expected` holds the new names the preview showed; Rust refuses if its own differ.
+     */
+    async renameFiles(rule: RenameRule, ids: TrackId[], expected: Record<TrackId, string>) {
+      if (busy) return;
+      setEditing(null);
+      writing = true;
+      await runTask<TaskEvent, TaskSummary>(
+        "Renaming",
+        "rename_apply",
+        { rule, ids, expected },
+        (e) => applyResults(e.results, false, true),
+        (s, secs) => {
+          const failed = s.failed ? `, ${s.failed} failed (see the marked rows)` : "";
+          return `Renamed: ${plural(s.succeeded, "file", "files")}${failed} in ${secs} s.`;
         },
       );
       await refreshHistory();

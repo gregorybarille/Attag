@@ -150,4 +150,6 @@ pub struct OperationInfo {
     pub label: String,
     pub files: usize,
     pub time_ms: u64,
+    /// "save" or "rename".
+    pub kind: &'static str,
 }

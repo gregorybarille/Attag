@@ -4,6 +4,7 @@ pub mod import;
 pub mod log;
 pub mod model;
 pub mod read;
+pub mod rename;
 pub mod save;
 pub mod scan;
 pub mod session;
@@ -40,6 +41,8 @@ pub fn run() {
             commands::reload_tracks,
             commands::remove_tracks,
             commands::clear_tracks,
+            commands::rename_preview,
+            commands::rename_apply,
         ])
         .run(tauri::generate_context!());
     if let Err(e) = result {

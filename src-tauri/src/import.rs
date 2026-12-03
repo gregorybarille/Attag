@@ -65,6 +65,7 @@ pub fn run(
                             path: path.clone(),
                             size: t.size_bytes,
                             modified_ms: t.modified_ms,
+                            track: t.clone(),
                         });
                         tracks.push(t);
                     }

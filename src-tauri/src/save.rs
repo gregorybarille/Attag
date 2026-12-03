@@ -4,7 +4,7 @@
 use crate::log::WriteLog;
 use crate::model::{FileError, FileResult, SaveItem, TaskEvent, TaskSummary, Track, TrackId};
 use crate::read::read_track;
-use crate::session::{FileRecord, JournalEntry, Session, lock};
+use crate::session::{Change, FileRecord, JournalEntry, Session, lock};
 use crate::write::{self, Previous, WriteError};
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Files per streamed batch.
-const BATCH: usize = 64;
+pub(crate) const BATCH: usize = 64;
 
-fn file_error(e: WriteError) -> FileError {
+pub(crate) fn file_error(e: WriteError) -> FileError {
     let kind = if matches!(e, WriteError::ChangedOnDisk) {
         "ChangedOnDisk"
     } else {
@@ -28,7 +28,7 @@ fn file_error(e: WriteError) -> FileError {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -109,7 +109,7 @@ fn run_batches<T: Sync>(
                     if let Some((path, previous, before)) = d.previous {
                         entries.push(JournalEntry {
                             path,
-                            previous,
+                            change: Change::Tags(previous),
                             size,
                             modified_ms,
                             before,
@@ -118,6 +118,7 @@ fn run_batches<T: Sync>(
                 }
                 match d.result {
                     Ok(t) => {
+                        s.set_track(d.id, &t);
                         summary.succeeded += 1;
                         results.push(FileResult {
                             id: d.id,
@@ -230,6 +231,13 @@ pub fn undo(
         let ids = s.ids_of(&paths);
         (op, ids)
     };
+    if op
+        .entries
+        .iter()
+        .any(|e| matches!(e.change, Change::Renamed { .. }))
+    {
+        return Some(crate::rename::undo(session, &op, &ids, log, emit));
+    }
     let (summary, restored) = run_batches(
         session,
         &op.entries,
@@ -237,8 +245,11 @@ pub fn undo(
         &mut emit,
         |e: &JournalEntry| {
             let id = ids.get(&e.path).copied().unwrap_or(0);
+            let Change::Tags(previous) = &e.change else {
+                return Done::failed(id, file_error(WriteError::Unsupported));
+            };
             let restored = write::check_unchanged(&e.path, e.size, e.modified_ms)
-                .and_then(|()| write::restore(&e.path, &e.previous, safe));
+                .and_then(|()| write::restore(&e.path, previous, safe));
             match restored {
                 Err(err) => {
                     let err = file_error(err);
@@ -253,7 +264,7 @@ pub fn undo(
                         result,
                         written: Some((size, modified_ms)),
                         // Returned so older entries for this file can take its new size and time.
-                        previous: Some((e.path.clone(), e.previous.clone(), e.before)),
+                        previous: Some((e.path.clone(), previous.clone(), e.before)),
                     }
                 }
             }
@@ -300,6 +311,7 @@ pub fn reload(session: &Mutex<Session>, ids: &[TrackId]) -> Vec<FileResult> {
             Ok(mut t) => {
                 t.id = id;
                 s.update(id, t.size_bytes, t.modified_ms);
+                s.set_track(id, &t);
                 FileResult {
                     id,
                     track: Some(t),

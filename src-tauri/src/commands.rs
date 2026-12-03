@@ -5,10 +5,11 @@ use crate::model::{
     FileResult, ImportEvent, ImportSummary, OperationInfo, SaveItem, TaskEvent, TaskSummary,
     TrackId,
 };
+use crate::rename::{self, Preview, Rule};
 use crate::save;
 use crate::session::{Session, lock};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::State;
 use tauri::ipc::Channel;
@@ -21,6 +22,8 @@ pub struct AppState {
     busy: Arc<AtomicBool>,
     /// Opened at startup in the app's log folder (`writes.log`).
     pub log: Arc<WriteLog>,
+    /// Newest Power Rename preview request; older ones stop early.
+    preview_seq: Arc<AtomicU64>,
 }
 
 /// Clears the busy flag however the task ends.
@@ -121,4 +124,42 @@ pub fn remove_tracks(ids: Vec<TrackId>, state: State<'_, AppState>) {
 #[tauri::command]
 pub fn clear_tracks(state: State<'_, AppState>) {
     lock(&state.session).clear();
+}
+
+/// Evaluates a Power Rename rule on rows. `seq` orders requests: a newer one
+/// makes this return `None` early. Runs beside other tasks; it only reads.
+#[tauri::command]
+pub async fn rename_preview(
+    rule: Rule,
+    ids: Vec<TrackId>,
+    seq: u64,
+    state: State<'_, AppState>,
+) -> Result<Option<Preview>, AppError> {
+    state.preview_seq.fetch_max(seq, Ordering::SeqCst);
+    let (session, latest) = (state.session.clone(), state.preview_seq.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        rename::preview(&session, &rule, &ids, &|| {
+            latest.load(Ordering::Relaxed) == seq
+        })
+    })
+    .await
+    .map_err(|e| AppError::Task(e.to_string()))
+}
+
+/// Apply rename: recomputes the rule in Rust and renames files on disk.
+#[tauri::command]
+pub async fn rename_apply(
+    rule: Rule,
+    ids: Vec<TrackId>,
+    expected: std::collections::HashMap<TrackId, String>,
+    on_event: Channel<TaskEvent>,
+    state: State<'_, AppState>,
+) -> Result<TaskSummary, AppError> {
+    let log = state.log.clone();
+    background(&state, move |session, _| {
+        rename::apply(session, &rule, &ids, &expected, &log, |e| {
+            drop(on_event.send(e))
+        })
+    })
+    .await?
 }

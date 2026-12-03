@@ -7,17 +7,9 @@ import { COLUMNS } from "./lib/columns";
 import { FIELD_LABELS, current, displayValue, parseValue, sameValue, type Field, type Value } from "./lib/edits";
 import { Icon } from "./icons";
 import { Table } from "./Table";
+import { PanelShell, btn } from "./ui";
+import { RenamePanel } from "./RenamePanel";
 
-const core =
-  "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap outline-none " +
-  "focus-visible:ring-2 focus-visible:ring-primary/60 disabled:pointer-events-none disabled:opacity-40";
-const base = `${core} px-3`;
-const btn = {
-  primary: `${base} bg-primary text-primary-foreground hover:bg-primary/90`,
-  outline: `${base} border bg-background hover:bg-accent`,
-  ghost: `${base} hover:bg-accent`,
-  icon: `${core} w-8 hover:bg-accent aria-pressed:bg-accent aria-pressed:text-primary`,
-};
 const isMac = navigator.userAgent.includes("Mac");
 const mod = isMac ? "⌘" : "Ctrl+";
 
@@ -121,6 +113,9 @@ export function App() {
               Open files
             </button>
             <span class="mx-1 h-5 w-px bg-border" />
+            <button class={btn.icon} aria-label="Power Rename" title="Power Rename: rename files or change a tag with rules" aria-pressed={app.panel() === "rename" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "rename" ? null : "rename"))}>
+              <Icon name="rename" />
+            </button>
             <button class={btn.icon} aria-label="History" title="History of saved changes" aria-pressed={app.panel() === "history" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "history" ? null : "history"))}>
               <Icon name="history" />
             </button>
@@ -186,6 +181,9 @@ export function App() {
           </Show>
           <Show when={app.panel() === "history"}>
             <HistoryPanel />
+          </Show>
+          <Show when={app.panel() === "rename"}>
+            <RenamePanel />
           </Show>
           <Show when={app.panel() === "settings"}>
             <SettingsPanel />
@@ -330,22 +328,6 @@ function ErrorPanel() {
   );
 }
 
-function PanelShell(props: { title: string; onClose?: () => void; children: unknown }) {
-  return (
-    <aside class="flex w-96 min-h-0 flex-col border-l bg-card">
-      <div class="flex items-center justify-between border-b px-5 py-3">
-        <h2 class="text-base font-semibold">{props.title}</h2>
-        <Show when={props.onClose}>
-          <button class="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Close panel" title="Close (Esc)" onClick={() => props.onClose?.()}>
-            <Icon name="x" />
-          </button>
-        </Show>
-      </div>
-      {props.children as never}
-    </aside>
-  );
-}
-
 const BATCH_FIELDS: Field[] = ["title", "artists", "album", "album_artist", "date", "genres", "track_no", "track_total", "disc_no", "disc_total"];
 
 /** Edits every selected row at once. Only fields the user changes are applied, as one undo step. */
@@ -442,7 +424,7 @@ function HistoryPanel() {
   return (
     <PanelShell title="History" onClose={() => app.setPanel(null)}>
       <p class="border-b px-5 py-2 text-xs text-muted-foreground">
-        Saved changes in this session, newest first. Only the newest can be undone. Files changed since are skipped.
+        Saves and renames in this session, newest first. Only the newest can be undone. Files changed since are skipped.
       </p>
       <Show when={app.operations().length > 0} fallback={<p class="px-5 py-10 text-center text-muted-foreground">Nothing saved yet.</p>}>
         <ul class="min-h-0 flex-1 overflow-auto">
@@ -480,6 +462,16 @@ function SettingsPanel() {
             <span class="mt-0.5 block text-xs text-muted-foreground">
               Write each file to a temporary copy in the same folder, then replace the original. Slower; protects a file if the
               app stops mid-write. Resets when the app restarts.
+            </span>
+          </span>
+        </label>
+        <label class="mt-4 flex cursor-pointer items-start gap-3">
+          <input type="checkbox" class="mt-0.5 accent-primary" checked={app.portableWarnings()} onChange={(e) => app.setPortableWarnings(e.currentTarget.checked)} />
+          <span>
+            <span class="block font-medium">Warn about names USB drives reject</span>
+            <span class="mt-0.5 block text-xs text-muted-foreground">
+              Power Rename flags names with \ : * ? " &lt; &gt; | or a trailing dot or space, which exFAT, FAT and Windows shares
+              refuse. The warning never blocks a rename.
             </span>
           </span>
         </label>

@@ -3,9 +3,12 @@
 A personal desktop app for batch-editing audio tags and file names.
 macOS (universal) and Linux x86_64. Tauri 2, Rust, Solid 2.
 
-Current state: iteration 2. Open files and folders and see their tags in a
+Current state: iteration 3. Open files and folders and see their tags in a
 fast, sortable, filterable table. Edit tags in the table or for many files at
 once, save them without losing other metadata, and undo a save from History.
+Rename files or change a tag in bulk with text, regex or tag-pattern rules
+(Power Rename), with a live preview and conflict checks; undo a rename from
+History.
 
 ## Formats
 

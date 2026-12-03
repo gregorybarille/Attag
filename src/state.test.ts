@@ -14,13 +14,14 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
   invoke: (cmd: string, args?: unknown) => {
     calls.push({ cmd, args });
-    if (cmd === "import_paths" || cmd === "save_tags" || cmd === "undo_operation") {
+    if (cmd === "import_paths" || cmd === "save_tags" || cmd === "undo_operation" || cmd === "rename_apply") {
       return new Promise((resolve, reject) => (reply = { resolve, reject }));
     }
-    return Promise.resolve(cmd === "history_list" ? [] : undefined);
+    return Promise.resolve(cmd === "history_list" ? historyList : undefined);
   },
 }));
 let confirmAnswer = false;
+let historyList: unknown[] = [];
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: async () => null, confirm: async () => confirmAnswer }));
 globalThis.requestAnimationFrame = ((f: FrameRequestCallback) => setTimeout(() => f(0), 0)) as typeof requestAnimationFrame;
 globalThis.cancelAnimationFrame = ((id: number) => clearTimeout(id)) as typeof cancelAnimationFrame;
@@ -43,6 +44,7 @@ function setup() {
 }
 
 beforeEach(() => {
+  historyList = [];
   channel = null;
   reply = null;
   calls.length = 0;
@@ -293,5 +295,52 @@ describe("while an import runs", () => {
     expect(app.pending[1]).toBeUndefined();
     channel!({ kind: "finished", summary: { imported: 0, failed: 0, cancelled: false } });
     reply!.resolve({ imported: 0, failed: 0, cancelled: false });
+  });
+});
+
+describe("rename results", () => {
+  const rule = {
+    target: "file_name", mode: "replace_text", find: "1", replace: "x", regex: false, case_sensitive: false,
+    trim: false, collapse_spaces: false, case: "none", dedupe: false, portable_warnings: true,
+  } as const;
+  async function rename(app: Awaited<ReturnType<typeof withRows>>, result: object) {
+    const done = app.renameFiles(rule, [1, 2], { 1: "x.mp3" });
+    channel!({ kind: "batch", results: [result as never], done: 1 });
+    channel!({ kind: "finished", summary: { succeeded: 0, failed: 0, cancelled: false } });
+    reply!.resolve({ succeeded: 0, failed: 0, cancelled: false });
+    await done;
+    await tick();
+  }
+  it("a later successful rename clears an earlier rename error, and keeps other errors", async () => {
+    const app = await withRows(2);
+    await rename(app, { id: 1, track: track(1), error: { kind: "Rename", message: "nope" } });
+    expect(app.rowErrors[1]?.kind).toBe("Rename");
+    expect(calls.find((c) => c.cmd === "rename_apply")?.args).toMatchObject({ expected: { 1: "x.mp3" } });
+    await rename(app, { id: 1, track: { ...track(1), file_name: "x.mp3" }, error: null });
+    expect(app.rowErrors[1]).toBeUndefined();
+    expect(app.byId().get(1)?.file_name).toBe("x.mp3");
+  });
+});
+
+describe("undoing a rename", () => {
+  it("keeps row errors it did not cause", async () => {
+    const app = await withRows(1);
+    // A failed save marks the row as changed on disk.
+    app.edit([1], { title: "x" });
+    flush();
+    const saving = app.save(false);
+    channel!({ kind: "batch", results: [{ id: 1, track: null, error: { kind: "ChangedOnDisk", message: "changed" } }], done: 1 });
+    channel!({ kind: "finished", summary: { succeeded: 0, failed: 1, cancelled: false } });
+    reply!.resolve({ succeeded: 0, failed: 1, cancelled: false });
+    await saving;
+    historyList = [{ id: 7, label: "Apply rename (1 file)", files: 1, time_ms: 0, kind: "rename" }];
+    await app.refreshHistory();
+    const undoing = app.undoOperation(7);
+    channel!({ kind: "batch", results: [{ id: 1, track: track(1), error: null }], done: 1 });
+    channel!({ kind: "finished", summary: { succeeded: 1, failed: 0, cancelled: false } });
+    reply!.resolve({ succeeded: 1, failed: 0, cancelled: false });
+    await undoing;
+    await tick();
+    expect(app.rowErrors[1]?.kind).toBe("ChangedOnDisk");
   });
 });

@@ -10,22 +10,26 @@ decision taken along the way.
 src/                    Frontend (Solid 2, TypeScript, Tailwind 4)
   main.tsx              Entry: render(<App/>)
   App.tsx               Shell: header, filter bar, side panel, status bar, shortcuts, drag-drop
+  RenamePanel.tsx       Power Rename side panel: rule form, live preview, apply
+  ui.tsx                Shared button styles and the side panel shell
   Table.tsx             Hand-written virtualized table
   state.ts              App state (signals/memos) and actions; IPC calls
   types.ts              IPC payload types, mirrors src-tauri/src/model.rs by hand
   icons.tsx             A few inlined Lucide icons (no icon package)
   lib/                  Pure logic, unit tested: columns, sort, filter, virtual, selection,
-                        edits (pending edits, undo/redo history, input parsing)
+                        edits (pending edits, undo/redo history, input parsing),
+                        rename (cleanup pattern, tag results, request numbers), diff
 src-tauri/src/          Backend (Rust, Tauri 2)
   lib.rs                Builder: plugins, state, command list
   commands.rs           Tauri commands and AppState
   import.rs             Import pipeline (scan -> parallel read -> streamed batches)
   save.rs               Save tags, undo and reload: parallel, streamed, journaled
   write.rs              Lossless tag writes and restores with lofty (SPEC 5.5)
-  log.rs                Append-only log of every tag write
+  rename.rs             Power Rename: rule evaluation, name conflicts, renames on disk and their undo
+  log.rs                Append-only log of every tag write and rename
   scan.rs               Folder walk and filtering
   read.rs               Tag and property reading with lofty
-  session.rs            TrackId -> path/size/mtime map, and the journal of applied operations
+  session.rs            TrackId -> path/size/mtime/last-read tags, and the journal of applied operations
   model.rs              IPC payload types (source of truth)
   error.rs              AppError, serialized as { kind, message }
 src-tauri/examples/make_fixtures.rs   Writes tags into the fixture corpus
@@ -44,6 +48,8 @@ tests/fixtures/                       One tagged file per format + corrupt.mp3
 | `reload_tracks` | `ids: number[]` | `FileResult[]` | Long task; re-reads files skipped as `ChangedOnDisk` |
 | `cancel_task` | — | — | Sets a flag checked before each walked entry and each file |
 | `remove_tracks` | `ids: number[]` | — | Forgets ids in the session; never touches files |
+| `rename_preview` | `rule: RenameRule`, `ids: number[]`, `seq: number` | `RenamePreview \| null` | Not a long task (runs beside them, reads only); `null` once a request with a higher `seq` arrived |
+| `rename_apply` | `rule: RenameRule`, `ids: number[]`, `expected: { [id]: newName }`, `onEvent: Channel<TaskEvent>` | `TaskSummary` | Long task; recomputes the preview, `Conflicts` if it has an error or a conflict; journals one "Apply rename" operation |
 | `clear_tracks` | — | — | Empties the session; also called when the frontend starts, so a webview reload cannot leave Rust holding rows the UI lost |
 
 Long tasks run in `spawn_blocking`, one at a time across import, save, undo
@@ -54,8 +60,8 @@ closes itself after the unsaved-edits check), `dialog:allow-open`,
 `dialog:allow-message` (confirmation dialogs). No filesystem plugin.
 
 Errors: commands return `AppError { kind, message }` with kind `Busy`,
-`Stale` or `Task`. Per-file save and undo failures are `FileError` with kind
-`ChangedOnDisk`, `Missing` or `Write`.
+`Stale`, `Conflicts`, `PreviewOutdated` or `Task`. Per-file failures are `FileError` with kind `ChangedOnDisk`, `Missing`,
+`Write` or `Rename`.
 
 ## Events (channel)
 
@@ -137,6 +143,72 @@ write or an error.
    time, so a file saved twice can have both saves undone in turn, while an
    older entry made stale by an outside change stays stale and is skipped.
 
+## Data flow: Power Rename
+
+1. The panel builds a `RenameRule` (target, mode, find, replace, options) and
+   the scope: the selected rows in the view, or every row in the view. On
+   each change it waits 150 ms, then calls `rename_preview` with a request
+   number that keeps growing across webview reloads (`nextSeq`). Rust keeps
+   the highest number seen; an older request stops between rows and returns
+   `null`, and the panel ignores any reply that is not its newest request.
+2. `rename::compute` is the only evaluator. It compiles the rule once
+   (fancy-regex, backtrack limit 100,000 steps per value; literal text is
+   escaped; an empty find changes nothing), applies it to each row in
+   parallel (to the stem for file names, the extension is kept), then trim,
+   collapse spaces and one case transform. Pattern mode fills tokens from
+   the tags Rust holds (`FileRecord::track`, the last read), sanitizing `/`,
+   NUL and `:` to `_`; a missing tag is a per-row conflict. A pattern or
+   regex error, including a runtime backtrack overflow, is a `RuleError`
+   for the form field, never a per-row result. Every rule runs once, on
+   the composed (NFC) value with its find and replace text composed too, so
+   typed accents match names stored decomposed (NFD) and a precomposed
+   letter is one character (a mark with no precomposed form stays
+   separate). A changed result is written composed. The preview diff compares composed text too. A result that differs from the old value
+   only in Unicode form counts as unchanged and keeps the original bytes.
+   Title Case keeps combining accents inside their word. A file name that is
+   not UTF-8 is left alone with a warning.
+3. For file names it then numbers duplicates if asked (" (2)", " (3)", ...,
+   skipping names taken in the batch or on disk), and checks each changed
+   name: empty, `.` or `..`; `/` or NUL; over 255 bytes; the same name as
+   another file of the batch in its folder; an existing file outside the
+   batch. Names are compared the way each folder's volume does
+   (`name_key`): on macOS `pathconf(_PC_CASE_SENSITIVE)`, and a
+   case-insensitive volume compares lowercased NFD (final sigma folded to
+   σ); Linux compares bytes. The duplicate fix remembers the next suffix per
+   wanted name, so it stays linear, and stops when superseded.
+   Warnings (hidden, `:` on macOS, characters exFAT/FAT/Windows reject or a
+   trailing dot or space, the last one switchable in Settings) never block.
+4. Apply on file names calls `rename_apply` with the rule, the ids and the
+   new names the preview showed. Rust runs `compute` again from the rule and
+   the ids and refuses (`Conflicts`) on any conflict, or if its names differ
+   from the ones shown (`PreviewOutdated`, for example a duplicate fix that
+   would now pick another suffix); the shown names are only compared, never
+   used. The
+   panel requests a fresh preview after every Apply. `rename_all` renames
+   with an exclusive rename (`renamex_np(RENAME_EXCL)` on macOS,
+   `renameat2(RENAME_NOREPLACE)` on Linux, check-then-rename where the
+   filesystem has neither), so an existing file is never replaced. A target
+   that is another move's source (swap, chain) or the file itself under
+   another case goes through a hidden temporary name in the same folder
+   (`.attag-rename-<pid>-<n>`). Before any second step, moves whose target
+   is still held by a file that could not move are sent back, repeated
+   until settled, so a cycle with one stuck file leaves every file at its
+   own name; a failed second step also moves the file back. Every rename on
+   disk, temporary steps included, is logged as it happens. Failures are
+   `FileError` kind `Rename`; a later successful rename clears them. Each file gets a result; rows
+   keep their ids and take the new path. The journal entry per file is
+   `Change::Renamed { from }` with the size and time after the rename.
+5. Undo of a rename checks each file is unchanged and runs the reverse moves
+   through the same `rename_all`. Older journal entries for a moved-back file
+   that match its state when the rename ran take its current size and time,
+   so save, rename, save can be undone all the way. `OperationInfo.kind` tells the
+   frontend a rename from a save: undoing a rename re-reads no tags, so it
+   leaves the rows' other errors (such as changed on disk) in place. Rename lines go to `writes.log` too.
+6. Apply on a tag field fetches a fresh preview (Rust again), parses each new
+   text with the cell editor's `parseValue` (rows it rejects, such as a
+   non-number for Track, are conflicts), and sets the values as pending
+   edits in one undo step. They reach disk on Save.
+
 ## Frontend state
 
 `createAppState()` (in `state.ts`) is created once in `App` and shared through
@@ -217,9 +289,27 @@ window (`onCloseRequested`).
   writes (lofty); the order has no meaning in ID3v2. Tests compare tags as
   frame lists sorted by key (stable, so the order of values within one key
   is still checked), not bytes.
-- **Dependencies for iteration 3** (asked 2026-12-03): `icu_normalizer` for
-  Unicode normalization in name comparison and `libc` for
-  `pathconf(_PC_CASE_SENSITIVE)`, both already in the tree through Tauri.
+- **Dependencies for iteration 3** (asked 2026-12-03, approved by the
+  owner): `icu_normalizer` 2.4 (default features off, `compiled_data` only)
+  for Unicode normalization in name comparison, and `libc` 0.2 for
+  `pathconf(_PC_CASE_SENSITIVE)`, `renamex_np` and `renameat2`. Both were
+  already in the tree through Tauri. `fancy-regex` 0.20 is named in the spec.
+- **Power Rename reads the values on disk.** Rows with unsaved edits are
+  previewed and renamed from their saved tags (what Rust holds); the panel
+  says how many rows in scope have unsaved edits the rule does not see. On a
+  tag field, Apply replaces those rows' pending edit of that field.
+- **Rules see composed Unicode.** A changed name is written composed
+  (NFC); an unchanged one keeps its bytes. So a rule cannot strip accents
+  with `\p{M}` (in composed text there are no separate marks). Unicode
+  normalization and accent folding are out of scope (BACKLOG); an earlier
+  attempt to also match decomposed bytes split accents from their letters.
+- **Keep match** keeps the first match; a value without a match is left
+  unchanged. **Remove match** takes literal text unless "Regex" is ticked.
+- **Volume model**: a folder is either case-insensitive and
+  normalization-insensitive (macOS default) or neither (case-sensitive macOS
+  volumes, and every Linux folder, as SPEC 5.13 states).
+- **Cleanup phrases and the portable-names setting** last for the app
+  session, like safe mode; saved presets are iteration 5.
 - **Undo is not cancellable**: an operation half undone could not be undone
   again, and a restore is as fast as a save.
 - **Session generation**: `clear` bumps a counter; an import started before
@@ -240,4 +330,10 @@ window (`onCloseRequested`).
   is exact. `tests/save.rs` covers the batch (changed and read-only files do
   not stop it), safe mode equivalence, undo, cancel and reload, plus an
   ignored benchmark: `cargo test --release --test save -- --ignored --nocapture`.
+- `tests/rename.rs` covers every mode, post-processing, pattern tokens,
+  backtracking, each conflict and warning, the duplicate fix, name
+  comparison on both volume kinds, and renames in a temp dir (plain, swap,
+  chain, case-only, a target appearing after the preview, undo, a changed
+  file skipped on undo, rename then save then both undone), plus an ignored
+  benchmark: `cargo test --release --test rename -- --ignored --nocapture`.
 - `npm test` runs `src/lib/*.test.ts` and `src/state.test.ts`.

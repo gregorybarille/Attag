@@ -47,7 +47,7 @@ export interface ImportSummary {
 }
 
 export interface AppError {
-  kind: "Busy" | "Stale" | "Task";
+  kind: "Busy" | "Stale" | "Conflicts" | "PreviewOutdated" | "Task";
   message: string;
 }
 
@@ -63,7 +63,7 @@ export interface SaveItem {
 }
 
 export interface FileError {
-  kind: "ChangedOnDisk" | "Missing" | "Write";
+  kind: "ChangedOnDisk" | "Missing" | "Write" | "Rename";
   message: string;
 }
 
@@ -90,4 +90,48 @@ export interface OperationInfo {
   label: string;
   files: number;
   time_ms: number;
+  kind: "save" | "rename";
+}
+
+// Power Rename (iteration 3). Rust evaluates every rule; see src-tauri/src/rename.rs.
+export type RenameTarget =
+  | "file_name" | "title" | "artists" | "album" | "album_artist" | "date" | "genres" | "track_no" | "disc_no";
+export type RenameMode = "replace_text" | "replace_regex" | "keep_match" | "remove_match" | "pattern";
+export type CaseTransform = "none" | "lower" | "upper" | "title" | "sentence";
+
+export interface RenameRule {
+  target: RenameTarget;
+  mode: RenameMode;
+  find: string;
+  replace: string;
+  /** Remove match: `find` is a regex. */
+  regex: boolean;
+  case_sensitive: boolean;
+  trim: boolean;
+  collapse_spaces: boolean;
+  case: CaseTransform;
+  dedupe: boolean;
+  portable_warnings: boolean;
+}
+
+export interface RenameIssue {
+  kind: string;
+  message: string;
+}
+
+export interface RenameRow {
+  id: TrackId;
+  old: string;
+  new: string;
+  conflicts: RenameIssue[];
+  warnings: RenameIssue[];
+}
+
+export interface RenamePreview {
+  rows: RenameRow[];
+  changed: number;
+  unchanged: number;
+  conflicts: number;
+  /** A rule that cannot run, shown under its field. */
+  error: { field: "find" | "mode"; message: string } | null;
 }

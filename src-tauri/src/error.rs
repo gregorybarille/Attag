@@ -7,6 +7,12 @@ pub enum AppError {
     Busy,
     #[error("That operation is no longer the newest one. Refresh the history.")]
     Stale,
+    #[error("The rename has conflicts or an invalid rule. Check the preview.")]
+    Conflicts,
+    #[error(
+        "The new names changed since the preview (for example a file appeared). Check the new preview."
+    )]
+    PreviewOutdated,
     #[error("A background task failed: {0}")]
     Task(String),
 }
@@ -16,6 +22,8 @@ impl AppError {
         match self {
             AppError::Busy => "Busy",
             AppError::Stale => "Stale",
+            AppError::Conflicts => "Conflicts",
+            AppError::PreviewOutdated => "PreviewOutdated",
             AppError::Task(_) => "Task",
         }
     }

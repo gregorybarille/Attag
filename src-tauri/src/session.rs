@@ -1,4 +1,4 @@
-use crate::model::{OperationInfo, TrackId};
+use crate::model::{OperationInfo, Track, TrackId};
 use crate::write::Previous;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -10,6 +10,8 @@ pub struct FileRecord {
     pub path: PathBuf,
     pub size: u64,
     pub modified_ms: u64,
+    /// The tags as last read, for rules that read them (Power Rename).
+    pub track: Track,
 }
 
 #[derive(Default)]
@@ -24,12 +26,22 @@ pub struct Session {
     next_op: u64,
 }
 
+/// What an applied operation changed in one file, and how to put it back.
+#[derive(Debug, Clone)]
+pub enum Change {
+    Tags(Previous),
+    /// The file was at `from`; `JournalEntry::path` is where it was moved.
+    Renamed {
+        from: PathBuf,
+    },
+}
+
 /// One file of an applied operation: what to put back, and the file's size and
 /// modified time right after the operation, to detect later changes.
 #[derive(Debug, Clone)]
 pub struct JournalEntry {
     pub path: PathBuf,
-    pub previous: Previous,
+    pub change: Change,
     pub size: u64,
     pub modified_ms: u64,
     /// Size and modified time just before the write.
@@ -50,8 +62,9 @@ impl Session {
     }
 
     /// Registers a file and returns its new id.
-    pub fn insert(&mut self, record: FileRecord) -> TrackId {
+    pub fn insert(&mut self, mut record: FileRecord) -> TrackId {
         self.next_id += 1;
+        record.track.id = self.next_id;
         self.paths.insert(record.path.clone());
         self.files.insert(self.next_id, record);
         self.next_id
@@ -75,6 +88,34 @@ impl Session {
             r.size = size;
             r.modified_ms = modified_ms;
         }
+    }
+
+    /// Records a file's tags as just read back.
+    pub fn set_track(&mut self, id: TrackId, track: &Track) {
+        if let Some(r) = self.files.get_mut(&id) {
+            r.track = Track {
+                id,
+                ..track.clone()
+            };
+        }
+    }
+
+    /// Records that a file now lives at `path` (same row id) and returns its row.
+    pub fn moved(&mut self, id: TrackId, path: &std::path::Path) -> Option<Track> {
+        let r = self.files.get_mut(&id)?;
+        self.paths.remove(&r.path);
+        self.paths.insert(path.to_path_buf());
+        r.path = path.to_path_buf();
+        r.track.path = path.display().to_string();
+        r.track.file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        r.track.folder = path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        Some(r.track.clone())
     }
 
     /// The ids of the rows showing the given paths, in one pass over the session.
@@ -105,6 +146,15 @@ impl Session {
                 label: o.label.clone(),
                 files: o.entries.len(),
                 time_ms: o.time_ms,
+                kind: if o
+                    .entries
+                    .iter()
+                    .any(|e| matches!(e.change, Change::Renamed { .. }))
+                {
+                    "rename"
+                } else {
+                    "save"
+                },
             })
             .collect()
     }
