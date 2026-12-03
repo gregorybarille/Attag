@@ -33,7 +33,9 @@ export function App() {
     },
   );
   const selectionHasEdits = createMemo(() => app.selectedInView().some((id) => app.pending[id]));
-  let filterInput!: HTMLInputElement;
+  let filterInput: HTMLInputElement | undefined;
+  // With an empty list the only actions are the ones in the middle of the window.
+  const hasRows = () => app.tracks().length > 0 || !!app.progress();
   let filterTimer: ReturnType<typeof setTimeout> | undefined;
 
   onSettled(() => {
@@ -51,8 +53,8 @@ export function App() {
         void app.openFiles();
       } else if (cmd && key === "f") {
         e.preventDefault();
-        filterInput.focus();
-        filterInput.select();
+        filterInput?.focus();
+        filterInput?.select();
       } else if (cmd && key === "a" && !inField) {
         e.preventDefault();
         app.selectAll();
@@ -122,6 +124,7 @@ export function App() {
         <header class="flex items-center justify-between gap-2 border-b px-5 py-3">
           <h1 class="text-base font-semibold">Library</h1>
           <div class="flex items-center gap-2">
+            <Show when={hasRows()}>
             <button class={btn.ghost} disabled={app.selectedInView().length === 0 || app.isWriting()} onClick={() => void app.removeSelected()} title="Remove the selected rows from the list. Files are not deleted.">
               <Icon name="listMinus" />
               Remove from list
@@ -139,6 +142,7 @@ export function App() {
               Open files
             </button>
             <span class="mx-1 h-5 w-px bg-border" />
+            </Show>
             <button class={btn.icon} aria-label="Power Rename" title="Power Rename: rename files or change a tag with rules" aria-pressed={app.panel() === "rename" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "rename" ? null : "rename"))}>
               <Icon name="rename" />
             </button>
@@ -158,13 +162,15 @@ export function App() {
           </div>
         </header>
 
+        <Show when={hasRows()}>
         <div class="flex items-center gap-2 border-b px-5 py-2.5">
           <label class="relative flex-1">
             <Icon name="search" class="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <input
               ref={filterInput}
               type="search"
-              placeholder={`Filter visible columns… (${mod}F)`}
+              value={app.query()}
+              placeholder={`Filter tracks… (${mod}F)`}
               aria-label="Filter rows"
               class="h-8 w-full rounded-md border bg-card pr-3 pl-8 outline-none placeholder:text-muted-foreground focus:border-primary/70 focus:ring-2 focus:ring-primary/30"
               onInput={(e) => {
@@ -197,6 +203,7 @@ export function App() {
             </Show>
           </button>
         </div>
+        </Show>
 
         <div class="flex min-h-0 flex-1">
           <main class="relative min-w-0 flex-1">
