@@ -4,7 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { AppContext, createAppState, logDetails, type LogEntry } from "./state";
 import { COLUMNS, COLUMN_BY_ID } from "./lib/columns";
-import { MISSING_FIELDS, quickFilterCount, type MissingField } from "./lib/filter";
+import { MISSING_FIELDS, NO_QUICK_FILTERS, quickFilterCount, type MissingField } from "./lib/filter";
 import type { Density, Theme } from "./lib/settings";
 import { FIELD_LABELS, current, displayValue, parseValue, sameValue, type Field, type Value } from "./lib/edits";
 import { Icon } from "./icons";
@@ -416,14 +416,11 @@ function QuickFilterBar() {
     app.setQuick((q) => ({ ...q, missing: on ? [...q.missing, f] : q.missing.filter((x) => x !== f) }));
   return (
     <div class="flex items-center gap-1.5" role="group" aria-label="Quick filters">
-      <button class={toggle} aria-pressed={app.quick().noCover ? "true" : "false"} title="Show only files without cover art" onClick={() => app.setQuick((q) => ({ ...q, noCover: !q.noCover }))}>
-        No cover
-      </button>
       <Dropdown
-        label="Missing tags"
+        label="Missing"
         width="w-48"
         button={(open, t) => (
-          <button class={toggle} aria-pressed={missing().length ? "true" : "false"} aria-expanded={open ? "true" : "false"} aria-haspopup="true" title="Show only files missing a tag" onClick={t}>
+          <button class={toggle} aria-pressed={missing().length ? "true" : "false"} aria-expanded={open ? "true" : "false"} aria-haspopup="true" title="Show only files missing the cover or a tag" onClick={t}>
             {missing().length ? `Missing: ${missing().length === 1 ? MISSING_FIELDS.find((m) => m.field === missing()[0])!.label : missing().length}` : "Missing…"}
             <Icon name="chevronDown" class="size-3.5" />
           </button>
@@ -447,7 +444,7 @@ function QuickFilterBar() {
         Unsaved
       </button>
       <Show when={quickFilterCount(app.quick()) > 0}>
-        <button class={btn.icon} aria-label="Clear quick filters" title="Clear quick filters" onClick={() => app.setQuick({ noCover: false, missing: [], unsaved: false })}>
+        <button class={btn.icon} aria-label="Clear quick filters" title="Clear quick filters" onClick={() => app.setQuick(NO_QUICK_FILTERS)}>
           <Icon name="x" />
         </button>
       </Show>

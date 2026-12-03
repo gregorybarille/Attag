@@ -372,7 +372,7 @@ two imports is listed in both entries.
 `createAppState()` (in `state.ts`) is created once in `App` and shared through
 `AppContext`. Tracks are one signal holding an array; `view` is a memo:
 `sortRows(filterRows(tracks, query, visibleColumns) ∩ quickFilter, sort)`.
-Quick filters (No cover, Missing title/artist/album/track number, Unsaved)
+Quick filters (Missing cover/title/artist/album/track number, Unsaved; the cover is one of the Missing choices since 2026-12-03, at the owner's request)
 combine with each other and the text filter by AND; several missing fields
 match a row missing any of them. Like the text filter they use the values on
 disk; Unsaved looks at pending edits.

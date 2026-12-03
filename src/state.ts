@@ -123,7 +123,7 @@ export function createAppState() {
   const view = createMemo(() => {
     const q = quick();
     const rows = filterRows(tracks(), query(), columns());
-    const active = q.noCover || q.missing.length > 0 || q.unsaved;
+    const active = q.missing.length > 0 || q.unsaved;
     // Pending edits are read only for the Unsaved filter, so other filters do not track every row's edits.
     const kept = active ? rows.filter((t) => quickFilter(t, q, q.unsaved && !!pending[t.id])) : rows;
     return sortRows(kept, sort());

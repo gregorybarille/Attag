@@ -318,7 +318,8 @@ export function Table() {
       role="gridcell"
       aria-readonly={props.column.field ? "false" : "true"}
       class={[
-        "shrink-0 px-2",
+        // Icon columns have no padding: a 20 px thumbnail in a 28 px column would be clipped.
+        props.column.icon ? "shrink-0" : "shrink-0 px-2",
         isEditing() ? "h-full overflow-visible px-0.5 py-0.5" : "truncate",
         {
           "text-right tabular-nums": props.column.numeric && !isEditing(),

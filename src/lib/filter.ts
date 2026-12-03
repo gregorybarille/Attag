@@ -9,9 +9,10 @@ export function filterRows(rows: readonly Track[], query: string, columns: reado
   return rows.filter((t) => cols.some((c) => c.text(t).toLowerCase().includes(q)));
 }
 
-/** Tags the "Missing" quick filter can look for. */
-export type MissingField = "title" | "artists" | "album" | "track_no";
+/** What the "Missing" quick filter can look for: the cover and some tags. */
+export type MissingField = "cover" | "title" | "artists" | "album" | "track_no";
 export const MISSING_FIELDS: { field: MissingField; label: string }[] = [
+  { field: "cover", label: "Cover" },
   { field: "title", label: "Title" },
   { field: "artists", label: "Artist" },
   { field: "album", label: "Album" },
@@ -19,18 +20,19 @@ export const MISSING_FIELDS: { field: MissingField; label: string }[] = [
 ];
 
 export interface QuickFilters {
-  noCover: boolean;
-  /** A row matches when any of these tags is missing. */
+  /** A row matches when any of these is missing. */
   missing: MissingField[];
   unsaved: boolean;
 }
 
-export const NO_QUICK_FILTERS: QuickFilters = { noCover: false, missing: [], unsaved: false };
+export const NO_QUICK_FILTERS: QuickFilters = { missing: [], unsaved: false };
 
 const blank = (s: string | null) => s == null || s.trim() === "";
 
 export function isMissing(t: Track, f: MissingField): boolean {
   switch (f) {
+    case "cover":
+      return t.cover_hash == null;
     case "artists":
       return t.artists.every((a) => blank(a));
     case "track_no":
@@ -45,10 +47,9 @@ export function isMissing(t: Track, f: MissingField): boolean {
  * looks at the values on disk; `hasEdits` says whether the row has unsaved edits.
  */
 export function quickFilter(t: Track, q: QuickFilters, hasEdits: boolean): boolean {
-  if (q.noCover && t.cover_hash != null) return false;
   if (q.missing.length && !q.missing.some((f) => isMissing(t, f))) return false;
   if (q.unsaved && !hasEdits) return false;
   return true;
 }
 
-export const quickFilterCount = (q: QuickFilters) => Number(q.noCover) + Number(q.missing.length > 0) + Number(q.unsaved);
+export const quickFilterCount = (q: QuickFilters) => Number(q.missing.length > 0) + Number(q.unsaved);
