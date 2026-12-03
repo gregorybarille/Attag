@@ -1,0 +1,5 @@
+{"created":"2026-11-30T10:00:00.000Z","count":3,"offset":0,"release-groups":[
+ {"id":"f5093c06-23e3-404f-aeaa-40f72885ee3a","type-id":"f529b476-6e62-324f-b0aa-1f3e33d313fc","score":100,"primary-type":"Album","title":"Kind of Blue","first-release-date":"1959-08-17","artist-credit":[{"name":"Miles Davis","artist":{"id":"561d854a-6a28-4aa7-8c99-323e6ce46c2a","name":"Miles Davis","sort-name":"Davis, Miles"}}],"releases":[{"id":"8a6a6d6b-0f8a-4b3c-9c7a-1d1b1e1f1a1a","title":"Kind of Blue","status":"Official"}]},
+ {"id":"2c0f3f5e-1a2b-4c3d-8e4f-5a6b7c8d9e0f","score":"92","primary-type":"Album","title":"Kind of Blue (Legacy Edition)","artist-credit":[{"name":"Miles Davis","artist":{"id":"561d854a-6a28-4aa7-8c99-323e6ce46c2a","name":"Miles Davis","sort-name":"Davis, Miles"}}]},
+ {"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","score":61,"primary-type":"Single","title":"So What","artist-credit":[{"name":"Miles Davis"}]}
+]}

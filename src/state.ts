@@ -2,8 +2,7 @@ import { createContext, createMemo, createSignal, createStore } from "solid-js";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import type {
-  AppError, FieldEdit, FileError, FileResult, ImportError, ImportEvent, ImportSummary, OperationInfo, RenameRule, SaveItem,
-  TaskEvent, TaskSummary, Track, TrackId,
+  AppError, CoverItem, FieldEdit, FileError, FileResult, ImportError, ImportEvent, ImportSummary, OperationInfo, RenameRule, SaveItem, SearchEvent, SearchSummary, TaskEvent, TaskSummary, Track, TrackId,
 } from "./types";
 import { COLUMN_BY_ID, DEFAULT_VISIBLE, type Column, type ColumnId } from "./lib/columns";
 import {
@@ -43,7 +42,7 @@ async function streamed<E extends { kind: string }, S>(
   return Promise.race([finished, new Promise<S>((r) => setTimeout(() => r(reply), 3000))]);
 }
 
-export type Panel = "errors" | "history" | "settings" | "rename";
+export type Panel = "errors" | "history" | "settings" | "rename" | "cover";
 
 export function createAppState() {
   const [tracks, setTracks] = createSignal<Track[]>([]);
@@ -68,6 +67,10 @@ export function createAppState() {
   const [operations, setOperations] = createSignal<OperationInfo[]>([]);
   const [portableWarnings, setPortableWarnings] = createSignal(true);
   const [cleanupPhrases, setCleanupPhrases] = createSignal<string[]>(DEFAULT_PHRASES);
+  const [coverMaxDim, setCoverMaxDim] = createSignal(1200);
+  const [coverQuality, setCoverQuality] = createSignal(85);
+  // The row whose cover the preview shows.
+  const [coverPreview, setCoverPreview] = createSignal<TrackId | null>(null);
 
   const columns = createMemo<Column[]>(() => columnIds().map((id) => COLUMN_BY_ID[id]));
   // Sort and filter use the values on disk, so editing a cell never moves rows.
@@ -225,6 +228,24 @@ export function createAppState() {
     }).catch(() => false);
   }
 
+  /** Sets or removes front covers as one operation, undoable from History. */
+  async function writeCovers(items: CoverItem[]) {
+    if (busy || !items.length) return;
+    setEditing(null);
+    writing = true;
+    await runTask<TaskEvent, TaskSummary>(
+      "Writing covers",
+      "cover_write",
+      { items, embed: { max_dim: coverMaxDim(), quality: coverQuality() }, safe: safeMode() },
+      (e) => applyResults(e.results, false),
+      (s, secs) => {
+        const failed = s.failed ? `, ${s.failed} failed (see the marked rows)` : "";
+        return `${s.cancelled ? "Cancelled" : "Covers written"}: ${plural(s.succeeded, "file", "files")}${failed} in ${secs} s.`;
+      },
+    );
+    await refreshHistory();
+  }
+
   function forget(ids: Set<TrackId>) {
     setPending((d) => {
       for (const id of ids) delete d[id];
@@ -240,6 +261,7 @@ export function createAppState() {
     selection, selectedInView, cursor, activeColumn, setActiveColumn, panel, setPanel,
     pending, history, rowErrors, editing, setEditing, safeMode, setSafeMode, operations, unsaved, changedOnDisk,
     failedRows, portableWarnings, setPortableWarnings, cleanupPhrases, setCleanupPhrases,
+    coverMaxDim, setCoverMaxDim, coverQuality, setCoverQuality, coverPreview, setCoverPreview,
     isBusy: () => progress() !== null,
     isWriting: () => {
       const p = progress();
@@ -424,6 +446,43 @@ export function createAppState() {
       await refreshHistory();
     },
     refreshHistory,
+
+    // Covers ----------------------------------------------------------------
+
+    /** Searches covers for the rows' albums on MusicBrainz and the Cover Art Archive. */
+    /** Rejects with the command's error (for example `Busy` while a cancelled search is still stopping). */
+    searchCovers(ids: TrackId[], onEvent: (e: SearchEvent) => void): Promise<SearchSummary> {
+      return streamed<SearchEvent, SearchSummary>("cover_search", { ids, maxDim: coverMaxDim() }, onEvent);
+    },
+    cancelSearch() {
+      return invoke("cover_search_cancel").catch(() => {});
+    },
+    writeCovers,
+    async setCoverFromFile() {
+      const ids = selectedInView();
+      if (busy || !ids.length) return;
+      const path = await open({ multiple: false, filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg"] }] }).catch(
+        (e) => void setMessage(`Could not open the dialog: ${errorMessage(e)}`),
+      );
+      if (typeof path === "string") await writeCovers([{ ids, source: { kind: "file", path } }]);
+    },
+    async removeCover() {
+      const all = byId();
+      const ids = selectedInView().filter((id) => all.get(id)?.front_cover);
+      if (busy) return;
+      if (!ids.length) {
+        setMessage("None of the selected files has a front cover.");
+        return;
+      }
+      const ok = await confirm(`Remove the front cover from ${plural(ids.length, "file", "files")}? Other pictures stay. You can undo it from History.`, {
+        title: "Remove cover",
+        kind: "warning",
+        okLabel: "Remove",
+        cancelLabel: "Cancel",
+      }).catch(() => false);
+      if (ok) await writeCovers([{ ids, source: { kind: "remove" } }]);
+    },
+
     /** Re-reads rows that were skipped as changed on disk; their pending edits stay. */
     async reloadChanged() {
       const ids = changedOnDisk();

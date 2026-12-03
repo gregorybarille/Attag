@@ -14,7 +14,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
   invoke: (cmd: string, args?: unknown) => {
     calls.push({ cmd, args });
-    if (cmd === "import_paths" || cmd === "save_tags" || cmd === "undo_operation" || cmd === "rename_apply") {
+    if (cmd === "import_paths" || cmd === "save_tags" || cmd === "undo_operation" || cmd === "rename_apply" || cmd === "cover_write") {
       return new Promise((resolve, reject) => (reply = { resolve, reject }));
     }
     return Promise.resolve(cmd === "history_list" ? historyList : undefined);
@@ -31,7 +31,7 @@ const { createAppState } = await import("./state");
 const track = (id: number): Track => ({
   id, path: `/m/${id}.mp3`, file_name: `${id}.mp3`, folder: "/m", format: "Mp3", tag_type: null, other_tags: [],
   track_no: null, track_total: null, disc_no: null, disc_total: null, title: `t${id}`, artists: [], album_artist: null,
-  album: null, date: null, genres: [], has_cover: false, duration_ms: 0, bitrate_kbps: null, sample_rate_hz: null,
+  album: null, date: null, genres: [], has_cover: false, cover_hash: null, front_cover: false, duration_ms: 0, bitrate_kbps: null, sample_rate_hz: null,
   size_bytes: 0, modified_ms: 0,
 });
 const tick = () => new Promise((r) => setTimeout(r, 5)).then(() => flush());
@@ -342,5 +342,38 @@ describe("undoing a rename", () => {
     await undoing;
     await tick();
     expect(app.rowErrors[1]?.kind).toBe("ChangedOnDisk");
+  });
+});
+
+describe("covers", () => {
+  it("remove cover asks, sends only files with a front cover, and shows them read back", async () => {
+    const app = setup();
+    const done = app.importPaths(["/m"]);
+    const rows = [track(1), { ...track(2), has_cover: true, cover_hash: "ab", front_cover: true }];
+    channel!({ kind: "batch", tracks: rows, errors: [], done: 2 });
+    channel!({ kind: "finished", summary: { imported: 2, failed: 0, cancelled: false } });
+    reply!.resolve({ imported: 2, failed: 0, cancelled: false });
+    await done;
+    await tick();
+    calls.length = 0;
+    app.selectAll();
+    flush();
+    confirmAnswer = false;
+    await app.removeCover();
+    expect(calls.some((c) => c.cmd === "cover_write")).toBe(false);
+    confirmAnswer = true;
+    const removing = app.removeCover();
+    await tick();
+    expect(calls.find((c) => c.cmd === "cover_write")?.args).toMatchObject({
+      items: [{ ids: [2], source: { kind: "remove" } }],
+      embed: { max_dim: 1200, quality: 85 },
+    });
+    channel!({ kind: "batch", results: [{ id: 2, track: track(2), error: null }], done: 1 });
+    channel!({ kind: "finished", summary: { succeeded: 1, failed: 0, cancelled: false } });
+    reply!.resolve({ succeeded: 1, failed: 0, cancelled: false });
+    await removing;
+    await tick();
+    expect(app.byId().get(2)?.cover_hash).toBeNull();
+    expect(app.message()).toMatch(/Covers written: 1 file/);
   });
 });

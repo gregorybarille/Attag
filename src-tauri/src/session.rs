@@ -34,6 +34,11 @@ pub enum Change {
     Renamed {
         from: PathBuf,
     },
+    /// The front cover pictures the operation replaced (none if there were
+    /// none), each kept whole in a file in the cache folder.
+    Cover {
+        stored: Vec<PathBuf>,
+    },
 }
 
 /// One file of an applied operation: what to put back, and the file's size and

@@ -22,6 +22,10 @@ export interface Track {
   date: string | null;
   genres: string[];
   has_cover: boolean;
+  /** Hash of the picture the row shows (the front cover, else the first picture). */
+  cover_hash: string | null;
+  /** The primary tag holds a front cover (in MP4, any picture). */
+  front_cover: boolean;
   duration_ms: number;
   bitrate_kbps: number | null;
   sample_rate_hz: number | null;
@@ -134,4 +138,51 @@ export interface RenamePreview {
   conflicts: number;
   /** A rule that cannot run, shown under its field. */
   error: { field: "find" | "mode"; message: string } | null;
+}
+
+// Covers ---------------------------------------------------------------------
+
+export interface ImageInfo {
+  width: number;
+  height: number;
+  /** "JPEG", "PNG", ... */
+  format: string;
+  bytes: number;
+}
+
+export interface CoverGroup {
+  artist: string;
+  album: string;
+  ids: TrackId[];
+  /** A file with a front cover already, as [row id, cover hash]. */
+  current: [TrackId, string] | null;
+}
+
+export interface Candidate extends ImageInfo {
+  /** Cache key of the downloaded image. */
+  key: string;
+  source: string;
+}
+
+export type SearchEvent =
+  | { kind: "groups"; groups: CoverGroup[]; skipped: TrackId[] }
+  | { kind: "searching"; group: number }
+  | { kind: "found"; group: number; candidates: Candidate[] }
+  | { kind: "failed"; group: number; message: string }
+  | { kind: "finished"; summary: SearchSummary };
+
+export interface SearchSummary {
+  groups: number;
+  found: number;
+  failed: number;
+  cancelled: boolean;
+  /** Requests that went to the network; the rest came from the cache. */
+  requests: number;
+}
+
+export type CoverSource = { kind: "candidate"; key: string } | { kind: "file"; path: string } | { kind: "remove" };
+
+export interface CoverItem {
+  ids: TrackId[];
+  source: CoverSource;
 }

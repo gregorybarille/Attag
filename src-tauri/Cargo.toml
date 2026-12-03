@@ -24,3 +24,6 @@ rayon = "=1.12.0"
 fancy-regex = "=0.20.2"
 icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 libc = "=0.2.191"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
+tokio = { version = "=1.54.1", features = ["sync", "time", "rt"] }

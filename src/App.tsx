@@ -9,6 +9,8 @@ import { Icon } from "./icons";
 import { Table } from "./Table";
 import { PanelShell, btn } from "./ui";
 import { RenamePanel } from "./RenamePanel";
+import { CoverPanel, CoverPreview } from "./CoverPanel";
+import { parseMaxDim, parseQuality } from "./lib/cover";
 
 const isMac = navigator.userAgent.includes("Mac");
 const mod = isMac ? "⌘" : "Ctrl+";
@@ -47,7 +49,8 @@ export function App() {
         if (e.shiftKey) app.redo();
         else app.undo();
       } else if (e.key === "Escape") {
-        app.setPanel(null);
+        if (app.coverPreview() != null) app.setCoverPreview(null);
+        else app.setPanel(null);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -116,6 +119,7 @@ export function App() {
             <button class={btn.icon} aria-label="Power Rename" title="Power Rename: rename files or change a tag with rules" aria-pressed={app.panel() === "rename" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "rename" ? null : "rename"))}>
               <Icon name="rename" />
             </button>
+            <CoverMenu />
             <button class={btn.icon} aria-label="History" title="History of saved changes" aria-pressed={app.panel() === "history" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "history" ? null : "history"))}>
               <Icon name="history" />
             </button>
@@ -185,6 +189,9 @@ export function App() {
           <Show when={app.panel() === "rename"}>
             <RenamePanel />
           </Show>
+          <Show when={app.panel() === "cover"}>
+            <CoverPanel />
+          </Show>
           <Show when={app.panel() === "settings"}>
             <SettingsPanel />
           </Show>
@@ -192,6 +199,8 @@ export function App() {
             <BatchPanel />
           </Show>
         </div>
+
+        <Show when={app.coverPreview()}>{(id) => <CoverPreview id={id()} />}</Show>
 
         <footer class="flex h-8 items-center gap-4 border-t bg-card px-5 text-xs text-muted-foreground">
           <span>
@@ -279,7 +288,16 @@ function ColumnMenu() {
   const app = useContext(AppContext);
   const [open, setOpen] = createSignal(false);
   return (
-    <div class="relative" onKeyDown={(e) => e.key === "Escape" && setOpen(false)}>
+    <div
+      class="relative"
+      onKeyDown={(e) => {
+        // Escape closes the open menu only, not the side panel too.
+        if (e.key === "Escape" && open()) {
+          e.stopPropagation();
+          setOpen(false);
+        }
+      }}
+    >
       <button class={btn.outline} aria-expanded={open() ? "true" : "false"} aria-haspopup="true" onClick={() => setOpen((o) => !o)}>
         <Icon name="columns" />
         Columns
@@ -295,6 +313,62 @@ function ColumnMenu() {
               </label>
             )}
           </For>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+/** Cover actions on the selected rows. */
+function CoverMenu() {
+  const app = useContext(AppContext);
+  const [open, setOpen] = createSignal(false);
+  const none = () => app.selectedInView().length === 0;
+  const item = "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent disabled:pointer-events-none disabled:opacity-40";
+  const run = (f: () => void) => {
+    setOpen(false);
+    f();
+  };
+  return (
+    <div
+      class="relative"
+      onKeyDown={(e) => {
+        // Escape closes the open menu only, not the side panel too.
+        if (e.key === "Escape" && open()) {
+          e.stopPropagation();
+          setOpen(false);
+        }
+      }}
+    >
+      <button
+        class={btn.icon}
+        aria-label="Cover"
+        title="Cover art for the selected files"
+        aria-haspopup="true"
+        aria-expanded={open() ? "true" : "false"}
+        aria-pressed={app.panel() === "cover" ? "true" : "false"}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <Icon name="image" />
+      </button>
+      <Show when={open()}>
+        <div class="fixed inset-0 z-20" onClick={() => setOpen(false)} />
+        <div class="absolute right-0 z-30 mt-1 w-56 rounded-md border bg-popover p-1 shadow-lg" role="menu">
+          <button role="menuitem" class={item} disabled={none()} onClick={() => run(() => app.setPanel("cover"))}>
+            <Icon name="search" />
+            Find cover…
+          </button>
+          <button role="menuitem" class={item} disabled={none() || app.isBusy()} onClick={() => run(() => void app.setCoverFromFile())}>
+            <Icon name="filePlus" />
+            Set cover from file…
+          </button>
+          <button role="menuitem" class={item} disabled={none() || app.isBusy()} onClick={() => run(() => void app.removeCover())}>
+            <Icon name="x" />
+            Remove cover…
+          </button>
+          <Show when={none()}>
+            <p class="px-2 py-1 text-xs text-muted-foreground">Select files first.</p>
+          </Show>
         </div>
       </Show>
     </div>
@@ -465,6 +539,7 @@ function SettingsPanel() {
             </span>
           </span>
         </label>
+        <CoverSettings />
         <label class="mt-4 flex cursor-pointer items-start gap-3">
           <input type="checkbox" class="mt-0.5 accent-primary" checked={app.portableWarnings()} onChange={(e) => app.setPortableWarnings(e.currentTarget.checked)} />
           <span>
@@ -477,5 +552,70 @@ function SettingsPanel() {
         </label>
       </div>
     </PanelShell>
+  );
+}
+
+/** Cover embedding settings. A value applies once it is valid. */
+function CoverSettings() {
+  const app = useContext(AppContext);
+  const [size, setSize] = createSignal(() => String(app.coverMaxDim()));
+  const [quality, setQuality] = createSignal(() => String(app.coverQuality()));
+  const sizeError = createMemo(() => {
+    const p = parseMaxDim(size());
+    return "error" in p ? p.error : null;
+  });
+  const qualityError = createMemo(() => {
+    const p = parseQuality(quality());
+    return "error" in p ? p.error : null;
+  });
+  const field = (bad: boolean) => [
+    "mt-1 h-8 w-28 rounded-md border bg-background px-2.5 tabular-nums outline-none focus:ring-2",
+    bad ? "border-destructive focus:ring-destructive/30" : "focus:border-primary/70 focus:ring-primary/30",
+  ];
+  return (
+    <section class="mt-5 border-t pt-4">
+      <h3 class="font-medium">Cover search</h3>
+      <p class="mt-0.5 text-xs text-muted-foreground">Covers come from MusicBrainz and the Cover Art Archive. The network is used only when you search.</p>
+      <h3 class="mt-4 font-medium">Embedded covers</h3>
+      <div class="mt-2 flex items-start gap-4">
+        <label class="block flex-1 text-xs text-muted-foreground">
+          Largest side (px)
+          <input
+            inputmode="numeric"
+            value={size()}
+            aria-invalid={sizeError() ? "true" : "false"}
+            class={field(!!sizeError())}
+            onInput={(e) => {
+              const v = e.currentTarget.value;
+              setSize(v);
+              const p = parseMaxDim(v);
+              if (!("error" in p)) app.setCoverMaxDim(p.value);
+            }}
+          />
+          <Show when={sizeError()}>
+            <span role="alert" class="mt-1 block text-destructive">{sizeError()} {app.coverMaxDim()} is used until then.</span>
+          </Show>
+        </label>
+        <label class="block flex-1 text-xs text-muted-foreground">
+          JPEG quality
+          <input
+            inputmode="numeric"
+            value={quality()}
+            aria-invalid={qualityError() ? "true" : "false"}
+            class={field(!!qualityError())}
+            onInput={(e) => {
+              const v = e.currentTarget.value;
+              setQuality(v);
+              const p = parseQuality(v);
+              if (!("error" in p)) app.setCoverQuality(p.value);
+            }}
+          />
+          <Show when={qualityError()}>
+            <span role="alert" class="mt-1 block text-destructive">{qualityError()} {app.coverQuality()} is used until then.</span>
+          </Show>
+        </label>
+      </div>
+      <p class="mt-2 text-xs text-muted-foreground">A JPEG or PNG within the size is embedded as is; anything else is resized and saved as JPEG.</p>
+    </section>
   );
 }

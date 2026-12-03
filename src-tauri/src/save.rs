@@ -5,10 +5,10 @@ use crate::log::WriteLog;
 use crate::model::{FileError, FileResult, SaveItem, TaskEvent, TaskSummary, Track, TrackId};
 use crate::read::read_track;
 use crate::session::{Change, FileRecord, JournalEntry, Session, lock};
-use crate::write::{self, Previous, WriteError};
+use crate::write::{self, WriteError};
 use rayon::prelude::*;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,7 +36,7 @@ pub(crate) fn now_ms() -> u64 {
 
 /// Reads a file back after a write. The write itself succeeded, so a read
 /// failure still yields the new size and modified time for the journal.
-fn read_back(path: &Path, id: TrackId) -> (Result<Track, FileError>, u64, u64) {
+pub(crate) fn read_back(path: &Path, id: TrackId) -> (Result<Track, FileError>, u64, u64) {
     match read_track(path) {
         Ok(mut t) => {
             t.id = id;
@@ -60,18 +60,25 @@ fn read_back(path: &Path, id: TrackId) -> (Result<Track, FileError>, u64, u64) {
     }
 }
 
-struct Done {
-    id: TrackId,
-    result: Result<Track, FileError>,
+pub(crate) struct Done {
+    pub id: TrackId,
+    pub result: Result<Track, FileError>,
     /// Size and modified time after a write; `None` if nothing was written.
-    written: Option<(u64, u64)>,
+    pub written: Option<(u64, u64)>,
     /// What to journal for this file, for operations that are journaled.
     /// With the file's size and modified time just before the write.
-    previous: Option<(std::path::PathBuf, Previous, (u64, u64))>,
+    pub previous: Option<(std::path::PathBuf, Change, (u64, u64))>,
+}
+
+pub(crate) fn missing() -> FileError {
+    FileError {
+        kind: "Missing",
+        message: "The row is no longer in the list.".into(),
+    }
 }
 
 impl Done {
-    fn failed(id: TrackId, e: FileError) -> Self {
+    pub(crate) fn failed(id: TrackId, e: FileError) -> Self {
         Done {
             id,
             result: Err(e),
@@ -83,7 +90,7 @@ impl Done {
 
 /// Runs `work` over `items` in parallel batches, streams the results, and
 /// records each written file's new size and modified time in the session.
-fn run_batches<T: Sync>(
+pub(crate) fn run_batches<T: Sync>(
     session: &Mutex<Session>,
     items: &[T],
     cancel: &AtomicBool,
@@ -106,10 +113,10 @@ fn run_batches<T: Sync>(
                 done += 1;
                 if let Some((size, modified_ms)) = d.written {
                     s.update(d.id, size, modified_ms);
-                    if let Some((path, previous, before)) = d.previous {
+                    if let Some((path, change, before)) = d.previous {
                         entries.push(JournalEntry {
                             path,
-                            change: Change::Tags(previous),
+                            change,
                             size,
                             modified_ms,
                             before,
@@ -170,11 +177,7 @@ pub fn save(
         |(id, record, edits)| {
             let id = *id;
             let Some(r) = record else {
-                let e = FileError {
-                    kind: "Missing",
-                    message: "The row is no longer in the list.".into(),
-                };
-                return Done::failed(id, e);
+                return Done::failed(id, missing());
             };
             let written = write::check_unchanged(&r.path, r.size, r.modified_ms)
                 .and_then(|()| write::save(&r.path, edits, safe));
@@ -187,7 +190,11 @@ pub fn save(
                 Ok(previous) => {
                     log.record("save", &r.path, Ok(()));
                     let (result, size, modified_ms) = read_back(&r.path, id);
-                    let previous = Some((r.path.clone(), previous, (r.size, r.modified_ms)));
+                    let previous = Some((
+                        r.path.clone(),
+                        Change::Tags(previous),
+                        (r.size, r.modified_ms),
+                    ));
                     Done {
                         id,
                         result,
@@ -245,11 +252,14 @@ pub fn undo(
         &mut emit,
         |e: &JournalEntry| {
             let id = ids.get(&e.path).copied().unwrap_or(0);
-            let Change::Tags(previous) = &e.change else {
-                return Done::failed(id, file_error(WriteError::Unsupported));
-            };
-            let restored = write::check_unchanged(&e.path, e.size, e.modified_ms)
-                .and_then(|()| write::restore(&e.path, previous, safe));
+            let restored = write::check_unchanged(&e.path, e.size, e.modified_ms).and_then(|()| {
+                match &e.change {
+                    Change::Tags(previous) => write::restore(&e.path, previous, safe),
+                    Change::Cover { stored } => crate::cover::load(stored)
+                        .and_then(|p| write::restore_front(&e.path, p, safe)),
+                    Change::Renamed { .. } => Err(WriteError::Unsupported),
+                }
+            });
             match restored {
                 Err(err) => {
                     let err = file_error(err);
@@ -264,12 +274,33 @@ pub fn undo(
                         result,
                         written: Some((size, modified_ms)),
                         // Returned so older entries for this file can take its new size and time.
-                        previous: Some((e.path.clone(), previous.clone(), e.before)),
+                        previous: Some((e.path.clone(), e.change.clone(), e.before)),
                     }
                 }
             }
         },
     );
+    // Pictures kept for this operation's undo go, unless an older operation shares them.
+    {
+        let s = lock(session);
+        let kept: HashSet<&Path> = s
+            .journal
+            .iter()
+            .flat_map(|o| &o.entries)
+            .filter_map(|e| match &e.change {
+                Change::Cover { stored } => Some(stored.iter().map(PathBuf::as_path)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for e in &op.entries {
+            if let Change::Cover { stored } = &e.change {
+                for p in stored.iter().filter(|p| !kept.contains(p.as_path())) {
+                    drop(std::fs::remove_file(p));
+                }
+            }
+        }
+    }
     // The restore rewrote these files. An older entry that recorded a file
     // exactly as this operation found it is still valid and takes the new
     // size and time; one that does not (the file changed in between) stays

@@ -101,6 +101,10 @@ pub fn read_track(path: &Path) -> Result<Track, String> {
         date: text(tag, ItemKey::RecordingDate).or_else(|| text(tag, ItemKey::Year)),
         genres: texts(tag, ItemKey::Genre),
         has_cover: tag.is_some_and(|t| !t.pictures().is_empty()),
+        cover_hash: tag
+            .and_then(|t| crate::cover::shown(t.pictures(), t.tag_type()))
+            .map(|p| crate::cover::hash(p.data())),
+        front_cover: tag.is_some_and(|t| crate::cover::front(t.pictures(), t.tag_type()).is_some()),
         duration_ms: props.duration().as_millis() as u64,
         bitrate_kbps: props
             .audio_bitrate()

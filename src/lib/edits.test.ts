@@ -10,7 +10,7 @@ function track(p: Partial<Track>): Track {
   return {
     id: nextId++, path: "/m/x.mp3", file_name: "x.mp3", folder: "/m", format: "Mp3", tag_type: "ID3v2",
     other_tags: [], track_no: null, track_total: null, disc_no: null, disc_total: null, title: null,
-    artists: [], album_artist: null, album: null, date: null, genres: [], has_cover: false,
+    artists: [], album_artist: null, album: null, date: null, genres: [], has_cover: false, cover_hash: null, front_cover: false,
     duration_ms: 0, bitrate_kbps: null, sample_rate_hz: null, size_bytes: 0, modified_ms: 0, ...p,
   };
 }

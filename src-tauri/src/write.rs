@@ -18,6 +18,7 @@ use lofty::mp4::{AtomIdent, Ilst, Mp4File};
 use lofty::mpeg::MpegFile;
 use lofty::ogg::tag::VorbisComments;
 use lofty::ogg::{OggPictureStorage, OpusFile, VorbisFile};
+use lofty::picture::{Picture, PictureType};
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::{ItemValue, Tag, TagItem, TagType};
@@ -36,6 +37,8 @@ pub enum WriteError {
     Encode(#[from] FileEncodingError),
     #[error("Unsupported file type.")]
     Unsupported,
+    #[error("Unreadable picture: {0}")]
+    Picture(#[from] lofty::picture::error::PictureParseError),
 }
 
 /// A file's primary tag as its concrete type.
@@ -408,4 +411,165 @@ pub fn restore(path: &Path, previous: &Previous, safe: bool) -> Result<(), Write
     let opts = restored.write_options();
     file.set_primary(restored)?;
     write_file(path, safe, |p| file.save(p, opts))
+}
+
+/// Puts `fronts` in place of the file's front cover pictures (none removes
+/// them) and returns what `restore_front` needs to undo it. Every other
+/// picture, tag and item stays as it was. In MP4, where pictures have no
+/// type, the first `covr` image is the front cover. The caller checks for
+/// changes on disk first.
+pub fn set_front(
+    path: &Path,
+    fronts: Vec<Picture>,
+    safe: bool,
+) -> Result<Vec<Picture>, WriteError> {
+    Ok(set_front_checked(path, fronts, safe, |_| Ok(()))?.unwrap_or_default())
+}
+
+/// `set_front` that first hands what it will replace to `keep` (to store it
+/// for undo) and writes nothing if `keep` fails. `None` when the file needed
+/// no change (nothing to remove), so nothing was written.
+pub fn set_front_checked(
+    path: &Path,
+    fronts: Vec<Picture>,
+    safe: bool,
+    keep: impl FnOnce(&[Picture]) -> Result<(), WriteError>,
+) -> Result<Option<Vec<Picture>>, WriteError> {
+    change_pictures(path, PictureChange::Front(fronts), safe, keep)
+}
+
+/// Undoes `set_front` with what it returned.
+pub fn restore_front(path: &Path, replaced: Vec<Picture>, safe: bool) -> Result<(), WriteError> {
+    change_pictures(path, PictureChange::Restore(replaced), safe, |_| Ok(())).map(drop)
+}
+
+/// What `change_pictures` writes.
+enum PictureChange {
+    /// New front covers.
+    Front(Vec<Picture>),
+    /// What a `Front` change returned: the front covers it replaced, or in
+    /// MP4 the whole picture list (removing the first picture there moves the
+    /// next one into its place, so only the whole list can be put back).
+    Restore(Vec<Picture>),
+}
+
+fn change_pictures(
+    path: &Path,
+    change: PictureChange,
+    safe: bool,
+    keep: impl FnOnce(&[Picture]) -> Result<(), WriteError>,
+) -> Result<Option<Vec<Picture>>, WriteError> {
+    let mut file = AnyFile::open(path)?;
+    let tag_type = file.primary_type();
+    let original = file.take_primary();
+    let had_tag = original.is_some();
+    let mut tag = original.unwrap_or_else(|| PrimaryTag::empty(tag_type));
+    let opts = tag.write_options();
+    let (PictureChange::Front(fronts) | PictureChange::Restore(fronts)) = &change;
+    let fronts = fronts.clone();
+    let previous = match (&mut file, &mut tag) {
+        // FLAC keeps pictures in PICTURE blocks; a front cover inside the comments is dropped too.
+        (AnyFile::Flac(f), PrimaryTag::Vorbis(c)) => {
+            let mut previous = swap_ogg(c, Vec::new())?;
+            previous.extend(swap_ogg(f, fronts.clone())?);
+            previous
+        }
+        (_, PrimaryTag::Vorbis(c)) => swap_ogg(c, fronts.clone())?,
+        (_, PrimaryTag::Id3v2(t)) => swap_id3(t, fronts.clone()),
+        (_, PrimaryTag::Ilst(t)) => {
+            let all: Vec<Picture> = t
+                .pictures()
+                .map(|i| i.cloned().collect())
+                .unwrap_or_default();
+            let new = match change {
+                PictureChange::Front(_) => fronts
+                    .iter()
+                    .cloned()
+                    .chain(all.iter().skip(1).cloned())
+                    .collect(),
+                PictureChange::Restore(_) => fronts.clone(),
+            };
+            if new == all {
+                return Ok(None);
+            }
+            t.remove_pictures();
+            for p in new {
+                t.insert_picture(p);
+            }
+            all
+        }
+    };
+    if previous.is_empty() && fronts.is_empty() {
+        return Ok(None);
+    }
+    keep(&previous)?;
+    // A file with no tag gets none just to hold nothing (a FLAC cover lives outside it).
+    let empty = match &tag {
+        PrimaryTag::Id3v2(t) => t.is_empty(),
+        PrimaryTag::Vorbis(t) => t.is_empty(),
+        PrimaryTag::Ilst(t) => t.is_empty(),
+    };
+    if had_tag || !empty {
+        file.set_primary(tag)?;
+    }
+    write_file(path, safe, |p| file.save(p, opts))?;
+    Ok(Some(previous))
+}
+
+fn is_front(p: &Picture) -> bool {
+    p.pic_type() == PictureType::CoverFront
+}
+
+/// Puts `fronts` where the front covers were (the first in place of the
+/// first, extra old ones removed, extra new ones appended), so picture order
+/// survives a set and its undo.
+fn swap_ogg<S: OggPictureStorage>(
+    s: &mut S,
+    fronts: Vec<Picture>,
+) -> Result<Vec<Picture>, WriteError> {
+    let at: Vec<usize> = (0..s.pictures().len())
+        .filter(|&i| is_front(&s.pictures()[i].0))
+        .collect();
+    let previous = at.iter().map(|&i| s.pictures()[i].0.clone()).collect();
+    let mut new = fronts.into_iter();
+    let mut gone = Vec::new();
+    for &i in &at {
+        match new.next() {
+            Some(p) => {
+                let info = lofty::picture::PictureInformation::from_picture(&p)?;
+                s.set_picture(i, p, info);
+            }
+            None => gone.push(i),
+        }
+    }
+    for i in gone.into_iter().rev() {
+        s.remove_picture(i);
+    }
+    for p in new {
+        s.insert_picture(p, None)?;
+    }
+    Ok(previous)
+}
+
+/// Same as `swap_ogg` for ID3v2 `APIC` frames.
+fn swap_id3(t: &mut Id3v2Tag, fronts: Vec<Picture>) -> Vec<Picture> {
+    let mut previous = Vec::new();
+    let mut new = fronts.into_iter();
+    t.retain_mut(|f| match f {
+        lofty::id3::v2::Frame::Picture(a) if is_front(&a.picture) => {
+            previous.push(a.picture.clone().into_owned());
+            match new.next() {
+                Some(p) => {
+                    a.picture = std::borrow::Cow::Owned(p);
+                    true
+                }
+                None => false,
+            }
+        }
+        _ => true,
+    });
+    for p in new {
+        drop(t.insert_picture(p));
+    }
+    previous
 }

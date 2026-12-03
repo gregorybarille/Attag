@@ -11,6 +11,7 @@ src/                    Frontend (Solid 2, TypeScript, Tailwind 4)
   main.tsx              Entry: render(<App/>)
   App.tsx               Shell: header, filter bar, side panel, status bar, shortcuts, drag-drop
   RenamePanel.tsx       Power Rename side panel: rule form, live preview, apply
+  CoverPanel.tsx        Find cover panel (search, choose, Replace or Keep, apply) and the cover preview
   ui.tsx                Shared button styles and the side panel shell
   Table.tsx             Hand-written virtualized table
   state.ts              App state (signals/memos) and actions; IPC calls
@@ -18,7 +19,8 @@ src/                    Frontend (Solid 2, TypeScript, Tailwind 4)
   icons.tsx             A few inlined Lucide icons (no icon package)
   lib/                  Pure logic, unit tested: columns, sort, filter, virtual, selection,
                         edits (pending edits, undo/redo history, input parsing),
-                        rename (cleanup pattern, tag results, request numbers), diff
+                        rename (cleanup pattern, tag results, request numbers), diff,
+                        cover (choices to write, Replace/Keep, settings validation)
 src-tauri/src/          Backend (Rust, Tauri 2)
   lib.rs                Builder: plugins, state, command list
   commands.rs           Tauri commands and AppState
@@ -26,6 +28,8 @@ src-tauri/src/          Backend (Rust, Tauri 2)
   save.rs               Save tags, undo and reload: parallel, streamed, journaled
   write.rs              Lossless tag writes and restores with lofty (SPEC 5.5)
   rename.rs             Power Rename: rule evaluation, name conflicts, renames on disk and their undo
+  cover.rs              Cover art: shown picture, hash, thumbnails, resize for embedding, set/remove task
+  search.rs             Cover search: album groups, rate limiter, HTTP disk cache, MusicBrainz/CAA parsing
   log.rs                Append-only log of every tag write and rename
   scan.rs               Folder walk and filtering
   read.rs               Tag and property reading with lofty
@@ -50,6 +54,10 @@ tests/fixtures/                       One tagged file per format + corrupt.mp3
 | `remove_tracks` | `ids: number[]` | — | Forgets ids in the session; never touches files |
 | `rename_preview` | `rule: RenameRule`, `ids: number[]`, `seq: number` | `RenamePreview \| null` | Not a long task (runs beside them, reads only); `null` once a request with a higher `seq` arrived |
 | `rename_apply` | `rule: RenameRule`, `ids: number[]`, `expected: { [id]: newName }`, `onEvent: Channel<TaskEvent>` | `TaskSummary` | Long task; recomputes the preview, `Conflicts` if it has an error or a conflict; journals one "Apply rename" operation |
+| `cover_info` | `id` | `ImageInfo \| null` | Dimensions, format and byte size of the cover a row shows |
+| `cover_search` | `ids`, `maxDim`, `onEvent: Channel<SearchEvent>` | `SearchSummary` | Not a long task (writes nothing); one search at a time (`Busy`); the only command that uses the network |
+| `cover_search_cancel` | — | — | Checked between requests |
+| `cover_write` | `items: { ids, source: candidate\|file\|remove }[]`, `embed: { max_dim, quality }`, `safe`, `onEvent` | `TaskSummary` | Long task; journals one "Set cover" or "Remove cover" operation |
 | `clear_tracks` | — | — | Empties the session; also called when the frontend starts, so a webview reload cannot leave Rust holding rows the UI lost |
 
 Long tasks run in `spawn_blocking`, one at a time across import, save, undo
@@ -142,6 +150,87 @@ write or an error.
    entry that matched that state takes the restored file's new size and
    time, so a file saved twice can have both saves undone in turn, while an
    older entry made stale by an outside change stays stale and is skipped.
+
+## Data flow: covers
+
+- **Which picture**: the front cover is the first picture typed
+  `CoverFront`; MP4 pictures have no type, so there the first `covr` image
+  is the front cover. A row shows its front cover, else its first picture.
+  `Track.cover_hash` hashes those bytes at import (std `DefaultHasher`, so a
+  toolchain update only refills the cache); `front_cover` says whether a
+  front cover exists.
+- **Images never cross IPC** (SPEC 5.10). Rust serves them on the `cover:`
+  scheme (`register_asynchronous_uri_scheme_protocol`): `thumb/<id>/<hash>`
+  (48 px JPEG), `full/<id>/<hash>`, `candthumb/<key>` (192 px) and
+  `cand/<key>` for downloaded candidates. The frontend builds URLs with
+  `convertFileSrc(path, "cover")` (`cover://localhost/...` on macOS,
+  `http://cover.localhost/...` on Linux); the CSP's `img-src` allows both.
+  The hash in the URL makes every response immutable
+  (`Cache-Control: max-age=31536000, immutable`).
+- **Thumbnails** are made on first request and cached in
+  `<app cache>/thumbs/<hash>-<size>.jpg`, never at import. At most 4 image
+  requests are decoded at once (a tokio semaphore). The table gives a
+  thumbnail it has not shown before its URL only once scrolling has paused
+  for 150 ms, so a fast scroll requests nothing; seen thumbnails come from the
+  webview cache.
+- **Search**: `search::group` groups the selection by (album artist, or first
+  artist) and album, in selection order; files with no album are skipped and
+  counted. Per group: one MusicBrainz release-group search
+  (`releasegroup:"…" AND artist:"…"`, matches with score ≥ 90, at most 3),
+  then the Cover Art Archive's JSON for each release group, then its front
+  image (the 1200 px thumbnail when the size setting allows, else or if it is
+  missing the original). Each candidate is downloaded and measured, and
+  offered with its dimensions. A failure (offline, HTTP error) is a message
+  on that group; the search goes on.
+- **HTTP**: every request carries `Attag/<version> ( https://github.com/gregorybarille/Attag )`.
+  Requests are spaced per host by `RateLimiter` (MusicBrainz 1.1 s, other
+  hosts 250 ms) and cached in `<app cache>/http/<hash of URL>` with their
+  status (200 or 404) for 30 days, so a repeated search makes no request
+  (`SearchSummary.requests` counts the real ones; the panel shows it).
+  Timeout 20 s; a body over 25 MB is refused as it streams in, with or
+  without a length header. Cache files are written atomically and read and
+  written on blocking threads. The rate limiters live in the app state, so a
+  search started right after another still waits its turn.
+- **Decoding**: images over 10,000 px on a side are refused before decoding
+  (thumbnails and embedding), so a small file cannot expand into gigabytes.
+- **Choosing**: the first candidate of each group is preselected; the user
+  can pick another or skip the album. A group whose files already include a
+  front cover shows the current cover next to the chosen one, with both
+  dimensions, and asks Replace or Keep; "Apply this choice to all remaining
+  albums" sets the same answer on every later undecided group. Apply stays
+  disabled until each such group has an answer. Keep leaves files that have a
+  front cover alone; files of that album without one still get the new cover.
+- **Embedding** (`cover::prepare`): a JPEG or PNG whose longer side is within
+  the size setting (default 1200 px) is embedded byte for byte; anything
+  else is resized to fit (Lanczos3) and encoded as JPEG at the quality
+  setting (default 85). Transparency is dropped, not blended.
+- **Writing** (`write::set_front`): the concrete tag is edited, like tag
+  saves: ID3v2 `APIC` frames typed front cover, Vorbis/Ogg picture blocks,
+  FLAC `PICTURE` blocks (a front cover inside the comments is removed too),
+  MP4 `covr` with its first image replaced. The new cover takes the old
+  one's place in the picture list, so order survives a set and its undo.
+  Other pictures, frames and items are untouched. Removing from a file with nothing to remove writes nothing;
+  a file without a tag gets one only if it must hold the picture. The
+  changed-on-disk check, safe mode, the log (`cover`) and read-back are those
+  of saves (`save::run_batches`).
+- **Undo**: the replaced pictures are stored whole (FLAC picture layout:
+  type, MIME type, description, data) in `<app cache>/undo/<hash>.pic`
+  before the file is written (`write::set_front_checked`); if storing fails
+  the file is not touched. One copy per distinct picture, so an album's
+  shared cover is stored once. The journal entry holds the paths
+  (`Change::Cover`). For MP4 the whole picture list
+  is stored, because removing the first picture moves the next one into its
+  place. Undo puts them back with `write::restore_front` and deletes the
+  stored files no remaining operation refers to. Each running instance
+  keeps its pictures in `undo/<pid>`; at startup the folders of instances
+  that are no longer running are deleted, since the journal does not survive
+  a restart.
+- **Undo limits** (found in review, left as is): the picture data, type,
+  MIME type and description come back exactly, but not always the bytes
+  around them. With several front covers, the extra ones return at the end
+  of the list. FLAC/Vorbis picture headers (width, height, colour depth)
+  are recomputed from the image, so a tagger's zeros become real values.
+  MP4's `covr` atom moves to the end of `ilst`.
 
 ## Data flow: Power Rename
 
@@ -273,8 +362,22 @@ window (`onCloseRequested`).
   (for example an MP3 with only ID3v1, or a WAV with only RIFF INFO) shows
   empty fields; the extra tag types appear in the Tags indicator.
 - **Date** comes from `RecordingDate`, falling back to `Year`.
-- **Cover hash** (SPEC 5.3) is not computed yet; it is only needed for the
-  thumbnail cache in iteration 4.
+- **Cover providers**: only MusicBrainz with the Cover Art Archive. The
+  spec named iTunes Search and Deezer as fallbacks; their terms (read
+  2026-12-03) conflict with embedding and caching covers (Apple: artwork only
+  to promote store content, beside a store badge; Deezer: no local copy, an
+  approved developer account), so the owner decided on 2026-12-03 to remove
+  both. With one provider there is no per-provider on/off setting.
+- **Provider terms** (read 2026-12-03): MusicBrainz allows at most one call
+  per second per client, requires an identifying User-Agent, and is free for
+  non-commercial use (musicbrainz.org/doc/MusicBrainz_API and
+  /Rate_Limiting); the app waits 1.1 s between calls. The Cover Art Archive
+  states no rate limit (musicbrainz.org/doc/Cover_Art_Archive/API); the app
+  waits 250 ms per host. Neither states caching rules; responses are cached
+  30 days.
+- **Dependencies for iteration 4**, named in the spec: `image` 0.25 (default
+  features off; jpeg, png, gif, webp, bmp), `reqwest` 0.13 (default features
+  off, `rustls`), `tokio` 1 (`sync`, `time`, `rt`).
 - **Errors** from the folder walk (for example permission denied) go to the
   same error list as parse failures.
 - **Frontend tests** use Vitest in the node environment: the pure logic in
@@ -336,4 +439,12 @@ window (`onCloseRequested`).
   chain, case-only, a target appearing after the preview, undo, a changed
   file skipped on undo, rename then save then both undone), plus an ignored
   benchmark: `cargo test --release --test rename -- --ignored --nocapture`.
+- `tests/cover.rs`: grouping, MusicBrainz and Cover Art Archive parsing
+  against saved JSON in `src-tauri/tests/data`, the rate limiter (calls at
+  least the interval apart), resize and re-encode rules, thumbnails, a whole
+  search served from the seeded cache with zero requests, and for every
+  fixture format (a back cover added to the copy): set a cover from a file,
+  front cover equals the new image, other pictures and all other metadata
+  unchanged, undo exact; remove, set, undo to no cover, undo the removal;
+  both write modes. No test touches the network.
 - `npm test` runs `src/lib/*.test.ts` and `src/state.test.ts`.

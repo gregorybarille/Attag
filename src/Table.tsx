@@ -4,7 +4,7 @@ import { AppContext } from "./state";
 import { COLUMNS, type Column } from "./lib/columns";
 import { visibleRange } from "./lib/virtual";
 import type { Track } from "./types";
-import { Icon } from "./icons";
+import { coverUrl } from "./CoverPanel";
 
 const ROW_H = 26;
 const HEADER_H = 30;
@@ -16,6 +16,10 @@ export function Table() {
   let scroller!: HTMLDivElement;
   const [scrollTop, setScrollTop] = createSignal(0);
   const [viewportH, setViewportH] = createSignal(0);
+  // Thumbnails not seen yet load only once scrolling pauses, so a fast scroll requests nothing.
+  const [scrolling, setScrolling] = createSignal(false);
+  let scrollTimer: ReturnType<typeof setTimeout> | undefined;
+  const loaded = new Set<string>();
   // Widths live in CSS variables on the root so resizing never re-renders rows.
   const widths: Record<string, number> = Object.fromEntries(COLUMNS.map((c) => [c.id, c.width]));
 
@@ -27,7 +31,10 @@ export function Table() {
   onSettled(() => {
     const ro = new ResizeObserver(() => setViewportH(scroller.clientHeight));
     ro.observe(scroller);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      clearTimeout(scrollTimer);
+    };
   });
 
   function scrollToIndex(i: number) {
@@ -176,6 +183,29 @@ export function Table() {
     );
   };
 
+  const Thumb = (props: { id: number; hash: string }) => {
+    const url = () => coverUrl(`thumb/${props.id}/${props.hash}`);
+    return (
+      <button
+        class="size-5 overflow-hidden rounded-[3px] bg-muted outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+        aria-label="Show cover"
+        title="Show cover"
+        onClick={(e) => {
+          e.stopPropagation();
+          app.setCoverPreview(props.id);
+        }}
+      >
+        <img
+          src={loaded.has(url()) || !scrolling() ? url() : undefined}
+          alt=""
+          draggable={false}
+          class="size-full object-cover"
+          onLoad={(e) => void loaded.add(e.currentTarget.getAttribute("src") ?? "")}
+        />
+      </button>
+    );
+  };
+
   const Cell = (props: { column: Column; track: Track }) => {
     const edits = () => app.pending[props.track.id];
     const edited = () => !!props.column.field && !!edits() && props.column.field in edits()!;
@@ -209,11 +239,7 @@ export function Table() {
       <Show when={!isEditing()} fallback={<Editor column={props.column} track={props.track} />}>
       <Show when={props.column.icon} fallback={text()}>
         <Show when={props.column.id === "cover"}>
-          <Show when={props.track.has_cover}>
-            <span role="img" aria-label="Has cover" title="Has embedded cover" class="text-success">
-              <Icon name="image" class="size-3.5" />
-            </span>
-          </Show>
+          <Show when={props.track.cover_hash}>{(h) => <Thumb id={props.track.id} hash={h()} />}</Show>
         </Show>
         <Show when={props.column.id === "tags" && props.track.other_tags.length > 0}>
           <span
@@ -244,7 +270,12 @@ export function Table() {
         aria-rowcount={app.view().length + 1}
         tabindex="0"
         class="min-h-0 flex-1 overflow-auto outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60"
-        onScroll={() => setScrollTop(scroller.scrollTop)}
+        onScroll={() => {
+          setScrollTop(scroller.scrollTop);
+          setScrolling(true);
+          clearTimeout(scrollTimer);
+          scrollTimer = setTimeout(() => setScrolling(false), 150);
+        }}
         onKeyDown={onKeyDown}
       >
         <div

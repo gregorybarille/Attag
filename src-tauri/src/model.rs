@@ -38,6 +38,10 @@ pub struct Track {
     pub date: Option<String>,
     pub genres: Vec<String>,
     pub has_cover: bool,
+    /// Hash of the picture the row shows (the front cover, else the first picture).
+    pub cover_hash: Option<String>,
+    /// The primary tag holds a front cover (in MP4, any picture).
+    pub front_cover: bool,
     pub duration_ms: u64,
     pub bitrate_kbps: Option<u32>,
     pub sample_rate_hz: Option<u32>,
