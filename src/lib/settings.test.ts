@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Track } from "../types";
-import { isMissing, quickFilter, quickFilterCount, NO_QUICK_FILTERS } from "./filter";
+import { isMissing, quickFilter, NO_QUICK_FILTERS } from "./filter";
 import { DEFAULT_SETTINGS, deletePreset, parseSettings, presetNameError, savePreset, type PresetRule, type Settings } from "./settings";
 
 function track(p: Partial<Track>): Track {
@@ -89,17 +89,16 @@ describe("presets", () => {
 
 describe("quick filters", () => {
   it("no filter passes everything", () => {
-    expect(quickFilter(track({}), NO_QUICK_FILTERS, false)).toBe(true);
-    expect(quickFilterCount(NO_QUICK_FILTERS)).toBe(0);
+    expect(quickFilter(track({}), NO_QUICK_FILTERS)).toBe(true);
   });
   it("missing cover", () => {
     const q = { ...NO_QUICK_FILTERS, missing: ["cover" as const] };
-    expect(quickFilter(track({ cover_hash: null }), q, false)).toBe(true);
-    expect(quickFilter(track({}), q, false)).toBe(false);
+    expect(quickFilter(track({ cover_hash: null }), q)).toBe(true);
+    expect(quickFilter(track({}), q)).toBe(false);
     // Cover and a tag: missing either one matches.
     const both = { ...NO_QUICK_FILTERS, missing: ["cover" as const, "title" as const] };
-    expect(quickFilter(track({ title: null }), both, false)).toBe(true);
-    expect(quickFilter(track({}), both, false)).toBe(false);
+    expect(quickFilter(track({ title: null }), both)).toBe(true);
+    expect(quickFilter(track({}), both)).toBe(false);
   });
   it("missing tags: blank text, empty lists and no number count as missing", () => {
     expect(isMissing(track({ title: "  " }), "title")).toBe(true);
@@ -113,15 +112,8 @@ describe("quick filters", () => {
   });
   it("several missing fields match a row missing any of them", () => {
     const q = { ...NO_QUICK_FILTERS, missing: ["title" as const, "album" as const] };
-    expect(quickFilter(track({ album: null }), q, false)).toBe(true);
-    expect(quickFilter(track({ title: null }), q, false)).toBe(true);
-    expect(quickFilter(track({ artists: [] }), q, false)).toBe(false);
-  });
-  it("unsaved edits, and filters combine with AND", () => {
-    const q = { missing: ["cover" as const], unsaved: true };
-    expect(quickFilter(track({ cover_hash: null }), q, true)).toBe(true);
-    expect(quickFilter(track({ cover_hash: null }), q, false)).toBe(false);
-    expect(quickFilter(track({}), q, true)).toBe(false);
-    expect(quickFilterCount({ missing: ["cover", "title"], unsaved: true })).toBe(2);
+    expect(quickFilter(track({ album: null }), q)).toBe(true);
+    expect(quickFilter(track({ title: null }), q)).toBe(true);
+    expect(quickFilter(track({ artists: [] }), q)).toBe(false);
   });
 });

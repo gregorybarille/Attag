@@ -9,7 +9,8 @@ decision taken along the way.
 ```
 src/                    Frontend (Solid 2, TypeScript, Tailwind 4)
   main.tsx              Entry: render(<App/>)
-  App.tsx               Shell: header, filter bar, quick filters, column menu, side panels (batch edit,
+  Tooltip.tsx           The app-wide tooltip that replaces native title tooltips
+  App.tsx               Shell: header, filter bar, quick filters, column menu, selection bar, side panels (batch edit,
                         history, log, settings), status bar, shortcuts and their overlay, drag-drop
   RenamePanel.tsx       Power Rename side panel: presets, rule form, live preview, apply
   CoverPanel.tsx        Find cover panel (search, choose, Replace or Keep, apply) and the cover preview
@@ -55,8 +56,7 @@ tests/fixtures/                       One tagged file per format + corrupt.mp3
 | `history_list` | — | `OperationInfo[]` | Newest first |
 | `reload_tracks` | `ids: number[]` | `FileResult[]` | Long task; re-reads files skipped as `ChangedOnDisk` |
 | `cancel_task` | — | — | Sets a flag checked before each walked entry and each file |
-| `remove_tracks` | `ids: number[]` | — | Forgets ids in the session; never touches files |
-| `rename_preview` | `rule: RenameRule`, `ids: number[]`, `edits: SaveItem[]`, `seq: number` | `RenamePreview \| null` | Not a long task (runs beside them, reads only); `null` once a request with a higher `seq` arrived |
+| `rename_preview` | `rule: RenameRule`, `ids: number[]`, `edits: SaveItem[]`, `seq: number` | `RenamePreview \| null` | Not a long task (runs beside them, reads only); `null` once a request with a higher `seq` arrived. `rows` holds only rows that change or have a conflict or warning (the counts cover all) |
 | `rename_apply` | `rule: RenameRule`, `ids: number[]`, `edits: SaveItem[]`, `expected: { [id]: newName }`, `onEvent: Channel<TaskEvent>` | `TaskSummary` | Long task; recomputes the preview, `Conflicts` if it has an error or a conflict; journals one "Apply rename" operation |
 | `cover_info` | `id` | `ImageInfo \| null` | Dimensions, format and byte size of the cover a row shows |
 | `cover_search` | `ids`, `maxDim`, `onEvent: Channel<SearchEvent>` | `SearchSummary` | Not a long task (writes nothing); one search at a time (`Busy`); the only command that uses the network |
@@ -94,7 +94,8 @@ Errors: commands return `AppError { kind, message }` with kind `Busy`,
 `batch { results: FileResult[], done }` every 64 files, `finished { summary }`.
 A `FileResult` carries the row id and either the file read back after the
 write or an error. The frontend applies result batches once per animation
-frame (like import batches). After a save, a saved row drops only the pending
+frame (like import batches), or at most every 300 ms while a sort is active,
+since each apply re-sorts the list; the end of the task applies the rest. After a save, a saved row drops only the pending
 values that were sent, so an edit made meanwhile stays pending.
 
 ## Data flow: import
@@ -113,8 +114,8 @@ values that were sent, so an edit made meanwhile stays pending.
 4. After each chunk the session lock is taken once to assign ids and record
    path, size and modified time; then a `batch` event is sent.
 5. The frontend buffers batches and appends them to the track list at most
-   once per animation frame, so a fast import never queues more renders than
-   frames. A file reported as failed again replaces its earlier error entry,
+   once per animation frame (every 300 ms while a sort is active), so a fast
+   import never queues more renders than frames. A file reported as failed again replaces its earlier error entry,
    and a file that later imports removes it.
 6. A drop or open during an import is queued and starts when it ends.
 
@@ -392,13 +393,18 @@ two imports is listed in both entries.
 
 `createAppState()` (in `state.ts`) is created once in `App` and shared through
 `AppContext`. Tracks are one signal holding an array; `view` is a memo:
-`sortRows(filterRows(tracks, query, visibleColumns) ∩ quickFilter, sort)`.
-Quick filters (Missing cover/title/artist/album/track number, Unsaved; the cover is one of the Missing choices since 2026-12-03, at the owner's request)
-combine with each other and the text filter by AND; several missing fields
+`filterRows(sorted, query, visibleColumns) ∩ quickFilter`, where `sorted` is
+a memo of `sortRows(tracks, sort)`: the sort is stable, so the result is the
+same as filtering first, and a filter keystroke does not re-sort (43 ms by
+title at 50,000 rows); the cost is that a sort sorts every row even while a
+narrow filter shows few.
+Quick filters (Missing cover/title/artist/album/track number; the cover is one of the Missing choices since 2026-12-03, at the owner's request)
+combine with the text filter by AND; several missing fields
 match a row missing any of them. Like the text filter they use the values on
-disk; Unsaved looks at pending edits.
+disk.
 `selectedInView` is the selected ids that the current view shows; the status
-bar count and "Remove from list" use it, so hidden rows are never acted on.
+bar count, the selection bar and its actions use it, so hidden rows are never
+acted on.
 
 Pending edits are a store (`pending[id][field]`), so a cell edit updates only
 that cell and its row marker. The undo history is a list of steps, each a list
@@ -431,6 +437,12 @@ window (`onCloseRequested`).
   `style.setProperty` during a pointer-event drag, so resizing never
   re-renders rows; the width is stored once the drag ends. No HTML5 drag and
   drop anywhere (SPEC 5.7).
+- The header row follows the row height, within 28 to 40 px.
+- Auto-fit: double-clicking a header's edge (or Alt+Enter on a focused
+  header) sets the width to the widest value among all rows in the view,
+  unsaved edits included, or the header label if wider. Text is measured
+  with a canvas in the cells' font (each distinct value once), not from the
+  DOM, since only the visible rows are rendered.
 - Column order: pressing a header and moving 4 px starts a drag (pointer
   capture); a line shows where the column lands and release moves it. A
   press without movement sorts. The Columns menu lists shown columns in
@@ -456,9 +468,15 @@ window (`onCloseRequested`).
   the cell and cannot be committed; clicking away keeps valid text and drops
   invalid text. Editable columns name their field (`Column.field`); Year
   edits the full date.
-- Markers: an edited cell has a warning background, a row with edits a
-  warning bar on the left, a row whose save failed a red bar and its error as
-  the row's tooltip.
+- Each row starts with a status dot and a tick box (a fixed lead cell, not a
+  column in the Columns menu). Dot: faint grey as opened, blue while a cell
+  of the row is being edited, orange with unsaved edits, green once written
+  this session (`writes`: each successful save, rename or cover write adds
+  one, an undo takes one back), red when the last write failed (its error is
+  the row's tooltip). A tick adds or removes the row from the selection
+  (Shift extends a range); the header box selects every row in view, shows a
+  dash when only some are, and clears the selection when all are. An edited
+  cell keeps its warning background; the cursor row keeps its blue bar.
 
 ## Decisions
 
@@ -539,11 +557,25 @@ window (`onCloseRequested`).
   iteration 3 "Preview list")**: changes show in the table cells instead of
   an old-over-new list under the rule form; the "Changed only" option went
   with the list.
+- **Toolbar (owner's decisions, 2026-12-03)**: by scope. The top bar holds
+  library actions: Open folder, Open files, a ⋯ menu (Clear list, Log,
+  History), Settings and Help (keyboard shortcuts). The table bar holds a
+  fixed-width filter, Missing, Columns, Power Rename (it works on all rows
+  when none is selected), undo, redo and Save, the bar's one primary button.
+  Actions on the selection (Edit tags, Cover, Revert, Save selected, Clear
+  selection) are in a bar that floats over the bottom of the table while any
+  row is selected, with the count; floating, so selecting a row (a plain
+  click does) never shifts the table, and the table gets room under its
+  last row while it shows. Emptying the selection closes the batch panel;
+  a filter that only hides the selected rows does not. A tick adds or
+  removes its row, Shift-tick adds the range from the last one. Buttons follow one rule: icon and text for every app action,
+  icon only for well-known symbols (undo, redo, ⋯, Settings, Help, close).
+  "Remove from list" (iteration 1) and the "Has unsaved edits" quick filter
+  (iteration 5) were removed; the `remove_tracks` command went with them.
 - **Batch edit panel**: opens by itself when two or more rows are selected
-  and no other panel is open (iteration 2). The toolbar's "Edit selected
-  files" button also opens it for one row or in place of another panel; that
-  panel has a close button. With one row selected and no panel, the status
-  bar says how to select more rows to edit them together.
+  and no other panel is open (iteration 2). "Edit tags" in the selection bar
+  also opens it for one row or in place of another panel; that panel has a
+  close button.
 - **Track and title from file names (owner's decision, 2026-12-03, taking
   part of a backlog item)**: only a leading track number and the rest as
   the title; other patterns stay in the backlog.
@@ -557,11 +589,28 @@ window (`onCloseRequested`).
 - **Session generation**: `clear` bumps a counter; an import started before
   a clear stops adding rows (a webview reload clears the session while an
   import from the old page may still run).
+- **Tooltips** (`Tooltip.tsx`): one tooltip for the whole app replaces the
+  native `title` tooltip, which takes about a second in WebKit and cannot be
+  tuned. Code writes a `data-tip` attribute instead of `title`, so Solid
+  adds and removes it like any attribute; while a tip shows, its element
+  points at it with `aria-describedby`. It shows after 300 ms, at once
+  within 500 ms of the previous one hiding (scanning a row of icons) and
+  when the element itself gets keyboard focus, and hides on leave, press,
+  click, Escape and scroll.
+- **Disabled buttons keep their tooltip**: they are not `pointer-events:
+  none`, so hovering a greyed-out icon still says what it does (the Edit
+  button also says to select rows first); they only do not highlight.
 - **UI**: flat slate theme modelled on the owner's ssix app (monospace UI
   font, blue primary, 1 px borders), light and dark following the system.
   Theme tokens are HSL variables in `src/index.css`.
 
 ## Packaging
+
+- **Dev builds** are optimized (`[profile.dev]` in `src-tauri/Cargo.toml`):
+  dependencies at level 3, Attag at level 1, because the image crate's
+  generic decode and resize code compiles into Attag. A cover thumbnail
+  takes 8 ms instead of 242 ms (M2 Max); an Attag rebuild about 2 s. Step
+  debugging shows fewer variables.
 
 - **macOS**: `npm run tauri build -- --target aarch64-apple-darwin` gives
   an Apple Silicon `.app` and `.dmg`; `bundle.macOS.minimumSystemVersion` is
@@ -578,6 +627,11 @@ window (`onCloseRequested`).
   emulation (Docker on Apple Silicon) Tauri's AppImage step cannot start the
   linuxdeploy tools, which are AppImages, so `packaging/linux/appimage.sh`
   extracts them and runs linuxdeploy on the AppDir Tauri prepared.
+- **Icon**: `src-tauri/icons/app-icon.svg` is the source (a tag with a
+  music note, flat, in the colours of the ssix icon, on Apple's grid: an
+  824 px rounded square on a 1024 px canvas). `npx tauri icon
+  src-tauri/icons/app-icon.svg` regenerates the PNG, `.icns` and `.ico`
+  files; its Android and iOS sets are not kept.
 - The bundle identifier `local.attag.app` makes Tauri warn that it ends in
   `.app`; it was the owner's choice and is kept.
 

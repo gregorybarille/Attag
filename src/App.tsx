@@ -4,12 +4,13 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { AppContext, createAppState, logDetails, type LogEntry } from "./state";
 import { COLUMNS, COLUMN_BY_ID } from "./lib/columns";
-import { MISSING_FIELDS, NO_QUICK_FILTERS, quickFilterCount, type MissingField } from "./lib/filter";
+import { MISSING_FIELDS, NO_QUICK_FILTERS, type MissingField } from "./lib/filter";
 import { MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, type Theme } from "./lib/settings";
 import { FIELD_LABELS, current, displayValue, parseValue, sameValue, type Field, type Value } from "./lib/edits";
 import { Icon } from "./icons";
 import { Table } from "./Table";
 import { PanelShell, btn } from "./ui";
+import { Tooltips } from "./Tooltip";
 import { RenamePanel } from "./RenamePanel";
 import { CoverPanel, CoverPreview } from "./CoverPanel";
 import { parseMaxDim, parseQuality } from "./lib/cover";
@@ -33,6 +34,15 @@ export function App() {
     },
   );
   const selectionHasEdits = createMemo(() => app.selectedInView().some((id) => app.pending[id]));
+  // The batch panel belongs to the selection: clearing it closes the panel, so a later click does not reopen it.
+  // A filter that only hides the selected rows keeps it (it hides, and comes back with them).
+  const batchOrphaned = createMemo(() => app.panel() === "batch" && app.selection().ids.size === 0);
+  createEffect(
+    () => batchOrphaned(),
+    (orphaned) => {
+      if (orphaned) app.setPanel(null);
+    },
+  );
   let filterInput: HTMLInputElement | undefined;
   // With an empty list the only actions are the ones in the middle of the window.
   const hasRows = () => app.tracks().length > 0 || !!app.progress();
@@ -120,62 +130,33 @@ export function App() {
 
   return (
     <AppContext value={app}>
+      <Tooltips />
       <div class="flex h-full flex-col">
         <header class="flex items-center justify-between gap-2 border-b px-5 py-3">
           <h1 class="text-base font-semibold">Library</h1>
           <div class="flex items-center gap-2">
             <Show when={hasRows()}>
-            <button class={btn.ghost} disabled={app.selectedInView().length === 0 || app.isWriting()} onClick={() => void app.removeSelected()} title="Remove the selected rows from the list. Files are not deleted.">
-              <Icon name="listMinus" />
-              Remove from list
-            </button>
-            <button class={btn.ghost} disabled={app.tracks().length === 0 || app.isBusy()} onClick={() => void app.clearList()} title="Empty the list. Files are not deleted.">
-              <Icon name="listX" />
-              Clear list
-            </button>
-            <button class={btn.outline} onClick={() => void app.openFolder()}>
-              <Icon name="folderOpen" />
-              Open folder
-            </button>
-            <button class={btn.primary} onClick={() => void app.openFiles()} title={`Open files (${mod}O)`}>
-              <Icon name="filePlus" />
-              Open files
-            </button>
-            <span class="mx-1 h-5 w-px bg-border" />
+              <button class={btn.outline} onClick={() => void app.openFolder()} data-tip="Add the audio files of a folder and its subfolders">
+                <Icon name="folderOpen" />
+                Open folder
+              </button>
+              <button class={btn.outline} onClick={() => void app.openFiles()} data-tip={`Add audio files (${mod}O)`}>
+                <Icon name="filePlus" />
+                Open files
+              </button>
+              <span class="mx-1 h-5 w-px bg-border" />
             </Show>
-            <button
-              class={btn.icon}
-              aria-label="Edit selected files"
-              title="Edit the tags of the selected files together"
-              // Stays enabled while the panel is open, so it can still be closed after the selection is cleared.
-              disabled={app.selectedInView().length === 0 && app.panel() !== "batch"}
-              aria-pressed={app.panel() === "batch" ? "true" : "false"}
-              onClick={() => app.setPanel((p) => (p === "batch" ? null : "batch"))}
-            >
-              <Icon name="edit" />
-            </button>
-            <button class={btn.icon} aria-label="Power Rename" title="Power Rename: rename files or change a tag with rules" aria-pressed={app.panel() === "rename" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "rename" ? null : "rename"))}>
-              <Icon name="rename" />
-            </button>
-            <CoverMenu />
-            <button class={btn.icon} aria-label="Log" title="Log: results of each operation, with the files that failed" aria-pressed={app.panel() === "log" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "log" ? null : "log"))}>
-              <Icon name="log" />
-            </button>
-            <button class={btn.icon} aria-label="History" title="History of saved changes" aria-pressed={app.panel() === "history" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "history" ? null : "history"))}>
-              <Icon name="history" />
-            </button>
-            <button class={btn.icon} aria-label="Settings" title="Settings" aria-pressed={app.panel() === "settings" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "settings" ? null : "settings"))}>
+            <MoreMenu />
+            <button class={btn.icon} aria-label="Settings" data-tip="Settings" aria-pressed={app.panel() === "settings" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "settings" ? null : "settings"))}>
               <Icon name="settings" />
             </button>
-            <button class={btn.icon} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" onClick={() => setShortcuts(true)}>
-              <Icon name="keyboard" />
-            </button>
+            <HelpMenu onShortcuts={() => setShortcuts(true)} />
           </div>
         </header>
 
         <Show when={hasRows()}>
         <div class="flex items-center gap-2 border-b px-5 py-2.5">
-          <label class="relative flex-1">
+          <label class="relative w-64 shrink-0">
             <Icon name="search" class="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <input
               ref={filterInput}
@@ -193,20 +174,23 @@ export function App() {
           </label>
           <QuickFilterBar />
           <ColumnMenu />
-          <span class="mx-1 h-5 w-px bg-border" />
-          <button class={btn.icon} aria-label="Undo edit" title={`Undo edit (${mod}Z)`} disabled={app.history().undo.length === 0 || app.isWriting()} onClick={() => app.undo()}>
+          <button
+            class={btn.action}
+            data-tip="Rename files or change a tag with rules, previewed in the table. Works on the selected rows, or on all rows when none is selected."
+            aria-pressed={app.panel() === "rename" ? "true" : "false"}
+            onClick={() => app.setPanel((p) => (p === "rename" ? null : "rename"))}
+          >
+            <Icon name="rename" />
+            Power Rename
+          </button>
+          <span class="flex-1" />
+          <button class={btn.icon} aria-label="Undo edit" data-tip={`Undo edit (${mod}Z)`} disabled={app.history().undo.length === 0 || app.isWriting()} onClick={() => app.undo()}>
             <Icon name="undo" />
           </button>
-          <button class={btn.icon} aria-label="Redo edit" title={`Redo edit (${mod}${shift}Z)`} disabled={app.history().redo.length === 0 || app.isWriting()} onClick={() => app.redo()}>
+          <button class={btn.icon} aria-label="Redo edit" data-tip={`Redo edit (${mod}${shift}Z)`} disabled={app.history().redo.length === 0 || app.isWriting()} onClick={() => app.redo()}>
             <Icon name="redo" />
           </button>
-          <button class={btn.ghost} disabled={!selectionHasEdits() || app.isWriting()} onClick={() => app.revertSelected()} title="Discard the unsaved edits of the selected rows">
-            Revert
-          </button>
-          <button class={btn.outline} disabled={!selectionHasEdits() || app.isBusy()} onClick={() => void app.save(true)} title="Save the edits of the selected rows">
-            Save selected
-          </button>
-          <button class={btn.primary} disabled={app.unsaved() === 0 || app.isBusy()} onClick={() => void app.save(false)} title={`Save all edits (${mod}S)`}>
+          <button class={btn.primary} disabled={app.unsaved() === 0 || app.isBusy()} onClick={() => void app.save(false)} data-tip={`Save all edits (${mod}S)`}>
             <Icon name="save" />
             Save
             <Show when={app.unsaved() > 0}>
@@ -220,6 +204,7 @@ export function App() {
           <main class="relative min-w-0 flex-1">
             <Show when={app.tracks().length > 0 || app.progress()} fallback={<EmptyState />}>
               <Table />
+              <SelectionBar hasEdits={selectionHasEdits()} />
             </Show>
             <Show when={dragging()}>
               <div class="pointer-events-none absolute inset-3 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed border-primary bg-primary/10 text-primary">
@@ -269,22 +254,19 @@ export function App() {
           <span>
             <span class="text-foreground">{app.selectedInView().length}</span> selected
           </span>
-          <Show when={app.selectedInView().length === 1 && !app.panel()}>
-            <span class="truncate">{isMac ? "⌘-click" : "Ctrl+click"} or Shift-click more rows to edit them together</span>
-          </Show>
           <Show when={app.unsaved() > 0}>
             <span class="text-warning">
               <span class="font-medium">{app.unsaved()}</span> unsaved
             </span>
           </Show>
           <Show when={app.failedRows() > 0}>
-            <span class="flex items-center gap-1 text-destructive" title="Rows that failed to save. Hover a row to see why.">
+            <span class="flex items-center gap-1 text-destructive" data-tip="Rows that failed to save. Hover a row to see why.">
               <Icon name="alert" class="size-3.5" />
               {app.failedRows()} failed
             </span>
           </Show>
           <Show when={app.changedOnDisk().length > 0}>
-            <button class="flex items-center gap-1 rounded px-1.5 text-foreground hover:bg-accent" disabled={app.isBusy()} onClick={() => void app.reloadChanged()} title="Read the files that changed on disk again. Their unsaved edits are kept.">
+            <button class="flex items-center gap-1 rounded px-1.5 text-foreground hover:bg-accent" disabled={app.isBusy()} onClick={() => void app.reloadChanged()} data-tip="Read the files that changed on disk again. Their unsaved edits are kept.">
               <Icon name="refresh" class="size-3.5" />
               Reload {app.changedOnDisk().length} changed
             </button>
@@ -306,7 +288,7 @@ export function App() {
           </Show>
           <span class="ml-auto truncate">{app.message()}</span>
           <Show when={logFailures() > 0}>
-            <button class="flex items-center gap-1 rounded px-1.5 text-destructive hover:bg-accent" title="Files that failed, listed in the log" onClick={() => app.setPanel("log")}>
+            <button class="flex items-center gap-1 rounded px-1.5 text-destructive hover:bg-accent" data-tip="Files that failed, listed in the log" onClick={() => app.setPanel("log")}>
               <Icon name="alert" class="size-3.5" />
               {logFailures()} {logFailures() === 1 ? "error" : "errors"}
             </button>
@@ -435,7 +417,7 @@ function QuickFilterBar() {
         label="Missing"
         width="w-48"
         button={(open, t) => (
-          <button class={toggle} aria-pressed={missing().length ? "true" : "false"} aria-expanded={open ? "true" : "false"} aria-haspopup="true" title="Show only files missing the cover or a tag" onClick={t}>
+          <button class={toggle} aria-pressed={missing().length ? "true" : "false"} aria-expanded={open ? "true" : "false"} aria-haspopup="true" data-tip="Show only files missing the cover or a tag" onClick={t}>
             {missing().length ? `Missing: ${missing().length === 1 ? MISSING_FIELDS.find((m) => m.field === missing()[0])!.label : missing().length}` : "Missing…"}
             <Icon name="chevronDown" class="size-3.5" />
           </button>
@@ -455,11 +437,8 @@ function QuickFilterBar() {
           </>
         )}
       </Dropdown>
-      <button class={toggle} aria-pressed={app.quick().unsaved ? "true" : "false"} title="Show only files with unsaved edits" onClick={() => app.setQuick((q) => ({ ...q, unsaved: !q.unsaved }))}>
-        Unsaved
-      </button>
-      <Show when={quickFilterCount(app.quick()) > 0}>
-        <button class={btn.icon} aria-label="Clear quick filters" title="Clear quick filters" onClick={() => app.setQuick(NO_QUICK_FILTERS)}>
+      <Show when={missing().length > 0}>
+        <button class={btn.icon} aria-label="Clear quick filters" data-tip="Clear quick filters" onClick={() => app.setQuick(NO_QUICK_FILTERS)}>
           <Icon name="x" />
         </button>
       </Show>
@@ -467,8 +446,135 @@ function QuickFilterBar() {
   );
 }
 
-/** Cover actions on the selected rows. */
-function CoverMenu() {
+const menuItem = "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent disabled:opacity-40 disabled:hover:bg-transparent";
+
+/** Actions on the ticked rows, floating over the bottom of the table while any row is selected (no layout shift). */
+function SelectionBar(props: { hasEdits: boolean }) {
+  const app = useContext(AppContext);
+  const n = () => app.selectedInView().length;
+  return (
+    <Show when={n() > 0}>
+      <div
+        role="toolbar"
+        aria-label="Selected rows"
+        // Centred without a transform: a transform would trap the Cover menu's fixed click-outside layer inside the bar.
+        // Below dropdown menus (z-30), above hovered rows (z-20).
+        class="absolute inset-x-0 bottom-3 z-25 mx-auto flex w-fit items-center gap-1.5 rounded-lg border bg-popover p-1.5 pl-3 shadow-lg"
+      >
+        <span class="mr-1 text-sm font-medium whitespace-nowrap tabular-nums">{n()} selected</span>
+        <button
+          class={btn.action}
+          data-tip="Edit the tags of the selected files together"
+          aria-pressed={app.panel() === "batch" ? "true" : "false"}
+          onClick={() => app.setPanel((p) => (p === "batch" ? null : "batch"))}
+        >
+          <Icon name="edit" />
+          Edit tags
+        </button>
+        <CoverMenu up />
+        <button class={btn.ghost} disabled={!props.hasEdits || app.isWriting()} onClick={() => app.revertSelected()} data-tip="Discard the unsaved edits of the selected rows">
+          <Icon name="undo" />
+          Revert
+        </button>
+        <button class={btn.outline} disabled={!props.hasEdits || app.isBusy()} onClick={() => void app.save(true)} data-tip="Save the edits of the selected rows">
+          <Icon name="save" />
+          Save selected
+        </button>
+        <span class="mx-0.5 h-5 w-px bg-border" />
+        <button class={btn.icon} aria-label="Clear selection" data-tip="Clear selection" onClick={() => app.selectNone()}>
+          <Icon name="x" />
+        </button>
+      </div>
+    </Show>
+  );
+}
+
+/** Less frequent panels, out of the toolbar. */
+function MoreMenu() {
+  const app = useContext(AppContext);
+  const open = (p: "log" | "history", close: () => void) => {
+    close();
+    app.setPanel(p);
+  };
+  return (
+    <Dropdown
+      label="More"
+      width="w-56"
+      button={(isOpen, toggle) => (
+        <button
+          class={btn.icon}
+          aria-label="More"
+          data-tip="Clear list, log and history"
+          aria-haspopup="true"
+          aria-expanded={isOpen ? "true" : "false"}
+          aria-pressed={app.panel() === "log" || app.panel() === "history" ? "true" : "false"}
+          onClick={toggle}
+        >
+          <Icon name="ellipsis" />
+        </button>
+      )}
+    >
+      {(close) => (
+        <>
+          <button
+            class={menuItem}
+            disabled={app.tracks().length === 0 || app.isBusy()}
+            onClick={() => {
+              close();
+              void app.clearList();
+            }}
+          >
+            <Icon name="listX" />
+            Clear list
+            <span class="ml-auto text-xs text-muted-foreground">files stay on disk</span>
+          </button>
+          <span class="my-1 block h-px bg-border" />
+          <button class={menuItem} onClick={() => open("log", close)}>
+            <Icon name="log" />
+            Log
+            <span class="ml-auto text-xs text-muted-foreground">results, failed files</span>
+          </button>
+          <button class={menuItem} onClick={() => open("history", close)}>
+            <Icon name="history" />
+            History
+            <span class="ml-auto text-xs text-muted-foreground">saved changes, undo</span>
+          </button>
+        </>
+      )}
+    </Dropdown>
+  );
+}
+
+function HelpMenu(props: { onShortcuts: () => void }) {
+  return (
+    <Dropdown
+      label="Help"
+      width="w-56"
+      button={(isOpen, toggle) => (
+        <button class={btn.icon} aria-label="Help" data-tip="Help" aria-haspopup="true" aria-expanded={isOpen ? "true" : "false"} onClick={toggle}>
+          <Icon name="help" />
+        </button>
+      )}
+    >
+      {(close) => (
+        <button
+          class={menuItem}
+          onClick={() => {
+            close();
+            props.onShortcuts();
+          }}
+        >
+          <Icon name="keyboard" />
+          Keyboard shortcuts
+          <span class="ml-auto text-xs text-muted-foreground">?</span>
+        </button>
+      )}
+    </Dropdown>
+  );
+}
+
+/** Cover actions on the selected rows. `up` opens the menu above the button (in the bar at the bottom). */
+function CoverMenu(props: { up?: boolean }) {
   const app = useContext(AppContext);
   const [open, setOpen] = createSignal(false);
   const none = () => app.selectedInView().length === 0;
@@ -489,19 +595,20 @@ function CoverMenu() {
       }}
     >
       <button
-        class={btn.icon}
-        aria-label="Cover"
-        title="Cover art for the selected files"
+        class={btn.action}
+        data-tip="Find, set or remove the cover of the selected files"
         aria-haspopup="true"
         aria-expanded={open() ? "true" : "false"}
         aria-pressed={app.panel() === "cover" ? "true" : "false"}
         onClick={() => setOpen((o) => !o)}
       >
         <Icon name="image" />
+        Cover
+        <Icon name="chevronDown" class="size-3.5" />
       </button>
       <Show when={open()}>
         <div class="fixed inset-0 z-20" onClick={() => setOpen(false)} />
-        <div class="absolute right-0 z-30 mt-1 w-56 rounded-md border bg-popover p-1 shadow-lg" role="menu">
+        <div class={["absolute z-30 w-56 rounded-md border bg-popover p-1 shadow-lg", props.up ? "bottom-full left-0 mb-1" : "right-0 mt-1"]} role="menu">
           <button role="menuitem" class={item} disabled={none()} onClick={() => run(() => app.setPanel("cover"))}>
             <Icon name="search" />
             Find cover…
@@ -579,7 +686,7 @@ function LogItem(props: { entry: LogEntry }) {
         </div>
         <button
           class={btn.ghost}
-          title="Copy the result and every failure as text"
+          data-tip="Copy the result and every failure as text"
           onClick={() =>
             void copyText(logDetails(props.entry)).then((ok) => {
               setCopied(ok);
@@ -677,7 +784,7 @@ function BatchPanel() {
                 <span class="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">
                   {FIELD_LABELS[f]}
                   <Show when={f in drafts()}>
-                    <span class="size-1.5 rounded-full bg-warning" title="Changed" />
+                    <span class="size-1.5 rounded-full bg-warning" data-tip="Changed" />
                   </Show>
                 </span>
                 <input
@@ -878,6 +985,7 @@ const SHORTCUTS: [string, string][] = [
   [`${shift}Enter`, "Show the cursor row's cover"],
   ["Enter or Space on a header", "Sort by that column"],
   [`${alt}← ${alt}→ on a header`, "Make the column narrower / wider"],
+  [`${alt}Enter on a header`, "Fit the column to its content (or double-click its edge)"],
   [`${alt}${shift}← ${alt}${shift}→ on a header`, "Move the column"],
   ["Esc", "Cancel the edit, close a menu, the preview or the side panel"],
   [`? or ${mod}/`, "Show this list"],
@@ -908,7 +1016,7 @@ function ShortcutsOverlay(props: { onClose: () => void }) {
       >
         <div class="flex items-center justify-between border-b px-5 py-3">
           <h2 id="shortcuts-title" class="text-base font-semibold">Keyboard shortcuts</h2>
-          <button ref={close} class="rounded p-1 text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/60" aria-label="Close" title="Close (Esc)" onClick={() => props.onClose()}>
+          <button ref={close} class="rounded p-1 text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/60" aria-label="Close" data-tip="Close (Esc)" onClick={() => props.onClose()}>
             <Icon name="x" />
           </button>
         </div>

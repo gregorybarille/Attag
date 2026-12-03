@@ -7,9 +7,10 @@ import type { Track } from "./types";
 import { coverUrl } from "./CoverPanel";
 import { diff } from "./lib/diff";
 
-const HEADER_H = 30;
 /** Pointer travel before a press on a header becomes a column drag instead of a sort click. */
 const DRAG_START_PX = 4;
+/** Height of the floating selection bar and its margin. */
+const BAR_ROOM = 60;
 const OVERSCAN = 8;
 
 export function Table() {
@@ -23,6 +24,8 @@ export function Table() {
   let scrollTimer: ReturnType<typeof setTimeout> | undefined;
   const loaded = new Set<string>();
   const rowH = () => app.rowHeight();
+  // The header follows the row height, within 28 to 40 px, so a tall row does not make a tall header.
+  const headerH = () => Math.min(40, Math.max(28, rowH()));
   const thumbPx = () => rowH() - 6;
   // Widths live in CSS variables on the root so resizing never re-renders rows.
   // The cover column is never narrower than its thumbnail.
@@ -52,8 +55,34 @@ export function Table() {
     },
   );
 
+  // Each row starts with its status dot and a tick box; the header's box selects or clears every row in view.
+  const lead = "flex w-12 shrink-0 items-center gap-2 pl-2.5";
+  let selectAll!: HTMLInputElement;
+  const allSelected = createMemo(() => app.view().length > 0 && app.selectedInView().length === app.view().length);
+  const someSelected = createMemo(() => app.selectedInView().length > 0 && !allSelected());
+  createEffect(
+    () => someSelected(),
+    (some) => {
+      selectAll.indeterminate = some;
+    },
+  );
+  /**
+   * After the native toggle, puts the box back in step with the selection: Solid skips the write when its value
+   * did not change. In a microtask, queued after Solid's own update, so the values read are the new ones.
+   */
+  function syncBox(box: HTMLInputElement, state: () => [checked: boolean, indeterminate: boolean]) {
+    queueMicrotask(() => {
+      [box.checked, box.indeterminate] = state();
+    });
+  }
+  // Room under the last row while the selection bar floats over the bottom of the table.
+  const barRoom = () => (app.selectedInView().length > 0 ? BAR_ROOM : 0);
+  /** What happened to a row's file: editing, a failed write, unsaved edits, saved this session, or as opened. */
+  const status = (id: number): keyof typeof STATUS =>
+    app.editing()?.id === id ? "editing" : app.rowErrors[id] ? "failed" : app.pending[id] ? "unsaved" : app.writes[id] ? "saved" : "original";
+
   const range = createMemo(() =>
-    visibleRange(scrollTop(), viewportH() - HEADER_H, rowH(), app.view().length, OVERSCAN),
+    visibleRange(scrollTop(), viewportH() - headerH(), rowH(), app.view().length, OVERSCAN),
   );
   const rows = createMemo(() => app.view().slice(range().start, range().end));
 
@@ -69,7 +98,7 @@ export function Table() {
   function scrollToIndex(i: number) {
     const h = rowH();
     const top = i * h;
-    const visible = scroller.clientHeight - HEADER_H;
+    const visible = scroller.clientHeight - headerH() - barRoom();
     if (top < scroller.scrollTop) scroller.scrollTop = top;
     else if (top + h > scroller.scrollTop + visible) scroller.scrollTop = top + h - visible;
   }
@@ -96,13 +125,51 @@ export function Table() {
       if (i >= 0) app.click(i, { toggle: true, range: false });
       return;
     }
-    const page = Math.max(1, Math.floor((scroller.clientHeight - HEADER_H) / rowH()) - 1);
+    const page = Math.max(1, Math.floor((scroller.clientHeight - headerH()) / rowH()) - 1);
     const n = app.view().length;
     const delta = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page, Home: -n, End: n }[e.key];
     if (!delta) return;
     e.preventDefault();
     const i = app.moveCursor(delta, e.shiftKey);
     if (i != null) scrollToIndex(i);
+  }
+
+  /** A cell's text: an edited cell shows its pending value through the column's own formatter. */
+  function cellText(column: Column, track: Track): string {
+    const edits = app.pending[track.id];
+    return column.field && edits && column.field in edits
+      ? column.text({ ...track, [column.field]: edits[column.field] } as Track)
+      : column.text(track);
+  }
+
+  let canvas: HTMLCanvasElement | undefined;
+  /** The widest of `texts` in the font of `el`, in px; each distinct text is measured once. */
+  function widest(texts: Iterable<string>, el: Element): number {
+    canvas ??= document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return 0;
+    const st = getComputedStyle(el);
+    ctx.font = `${st.fontWeight} ${st.fontSize} ${st.fontFamily}`;
+    let max = 0;
+    for (const t of new Set(texts)) max = Math.max(max, ctx.measureText(t).width);
+    return max;
+  }
+
+  /** Fits a column to its longest value among all rows in the view, and its header, like Excel's double-click. */
+  function autofit(column: Column) {
+    const headerCell = header.querySelector(`[data-col="${column.id}"]`) ?? header;
+    // Header: label, 16 px padding and room for the sort arrow.
+    const label = column.id === "cover" ? 0 : widest([column.label], headerCell) + 30;
+    let content = 0;
+    if (column.id === "tags") {
+      const badge = scroller.querySelector("[role=gridcell] .rounded-full") ?? scroller;
+      content = widest(app.view().map((t) => t.other_tags.join(" ")), badge) + 20;
+    } else if (!column.icon) {
+      const cell = scroller.querySelector("[role=gridcell]") ?? scroller;
+      content = widest(app.view().map((t) => cellText(column, t)), cell) + 18;
+    }
+    // The cover column never goes below its thumbnail (see width()).
+    app.setColumnWidth(column.id, Math.ceil(Math.max(label, content)));
   }
 
   function startResize(e: PointerEvent, id: ColumnId) {
@@ -174,7 +241,10 @@ export function Table() {
   /** Keyboard on a focused header: Enter or Space sorts, Alt+arrows resize, Alt+Shift+arrows move. */
   function headerKey(e: KeyboardEvent, column: Column) {
     const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
-    if (e.key === "Enter" || e.key === " ") {
+    if (e.key === "Enter" && e.altKey) {
+      e.preventDefault();
+      autofit(column);
+    } else if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       app.sortBy(column);
     } else if (step && e.altKey && e.shiftKey) {
@@ -195,7 +265,7 @@ export function Table() {
       tabindex="0"
       aria-sort={app.sort()?.column.id === props.column.id ? (app.sort()!.dir === "asc" ? "ascending" : "descending") : "none"}
       aria-label={props.column.label}
-      title={`${props.column.label}: click to sort, drag to move`}
+      data-tip={`${props.column.label}: click to sort, drag to move`}
       class={[
         "relative flex shrink-0 cursor-default items-center gap-1 px-2 outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60",
         { "justify-end": props.column.numeric, "text-foreground": app.sort()?.column.id === props.column.id, "opacity-50": drag()?.id === props.column.id },
@@ -210,7 +280,12 @@ export function Table() {
       </Show>
       <div
         class="absolute top-1.5 right-0 h-[calc(100%-12px)] w-1.5 cursor-col-resize border-r hover:border-primary hover:border-r-2"
+        data-tip="Drag to resize, double-click to fit the content"
         onPointerDown={(e) => startResize(e, props.column.id)}
+        onDblClick={(e) => {
+          e.stopPropagation();
+          autofit(props.column);
+        }}
       />
     </div>
   );
@@ -315,7 +390,7 @@ export function Table() {
           const s = scroller.getBoundingClientRect();
           const grow = (b.height * zoom() - b.height) / 2;
           e.currentTarget.style.transformOrigin =
-            b.top - grow < s.top + HEADER_H ? "top left" : b.bottom + grow > s.bottom ? "bottom left" : "left";
+            b.top - grow < s.top + headerH() ? "top left" : b.bottom + grow > s.bottom ? "bottom left" : "left";
           // Same delay as the zoom, and not while scrolling, so sweeping the column requests no large pictures.
           clearTimeout(hoverTimer);
           hoverTimer = setTimeout(() => setHovered(!scrolling()), 150);
@@ -325,7 +400,7 @@ export function Table() {
           setHovered(false);
         }}
         aria-label="Show cover"
-        title={`Show cover (${navigator.userAgent.includes("Mac") ? "⇧" : "Shift+"}Enter)`}
+        data-tip={`Show cover (${navigator.userAgent.includes("Mac") ? "⇧" : "Shift+"}Enter)`}
         // Kept out of the Tab order: Shift+Enter on the grid opens the cursor row's cover.
         tabindex="-1"
         onClick={(e) => {
@@ -351,9 +426,7 @@ export function Table() {
   const Cell = (props: { column: Column; track: Track }) => {
     const edits = () => app.pending[props.track.id];
     const edited = () => !!props.column.field && !!edits() && props.column.field in edits()!;
-    // An edited cell shows its pending value through the column's own formatter.
-    const text = () =>
-      edited() ? props.column.text({ ...props.track, [props.column.field!]: edits()![props.column.field!] } as Track) : props.column.text(props.track);
+    const text = () => cellText(props.column, props.track);
     const isEditing = () => {
       const e = app.editing();
       return !!e && e.id === props.track.id && e.column === props.column.id;
@@ -383,7 +456,7 @@ export function Table() {
         },
       ]}
       style={{ width: `var(--w-${props.column.id})` }}
-      title={[renamed()?.problem, edited() && "Unsaved edit"].filter(Boolean).join("\n") || undefined}
+      data-tip={[renamed()?.problem, edited() && "Unsaved edit"].filter(Boolean).join("\n") || undefined}
       onClick={() => app.setActiveColumn(props.column.id)}
       onDblClick={() => props.column.field && app.startEdit(props.track.id, props.column.id)}
     >
@@ -394,7 +467,7 @@ export function Table() {
         </Show>
         <Show when={props.column.id === "tags" && props.track.other_tags.length > 0}>
           <span
-            title={`This file also has ${props.track.other_tags.join(", ")}. Attag edits only its ${props.track.tag_type ?? "main"} tag, so players that read the other one may still show the old values.`}
+            data-tip={`This file also has ${props.track.other_tags.join(", ")}. Attag edits only its ${props.track.tag_type ?? "main"} tag, so players that read the other one may still show the old values.`}
             class="truncate rounded-full border px-1.5 text-[10px] leading-4 text-warning"
           >
             {props.track.other_tags.join(" ")}
@@ -433,14 +506,33 @@ export function Table() {
           role="row"
           aria-rowindex={1}
           class="sticky top-0 z-30 flex w-max min-w-full border-b bg-card text-xs text-muted-foreground"
-          style={{ height: `${HEADER_H}px` }}
+          style={{ height: `${headerH()}px` }}
         >
+          <div class={lead}>
+            <input
+              ref={selectAll}
+              type="checkbox"
+              class="accent-primary"
+              aria-label="Select all rows"
+              data-tip="Select all rows"
+              checked={allSelected()}
+              disabled={app.view().length === 0}
+              // No focus on click, so the table keeps its keyboard shortcuts (WebKitGTK focuses checkboxes).
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                // Not preventDefault: a cancelled click restores the old box state after Solid has written the new one.
+                if (allSelected()) app.selectNone();
+                else app.selectAll();
+                syncBox(e.currentTarget, () => [allSelected(), someSelected()]);
+              }}
+            />
+          </div>
           <For each={app.columns()}>{(c) => <HeaderCell column={c} />}</For>
           <Show when={drag()}>
             {(d) => <div class="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-primary" style={{ left: `${Math.max(0, d().x - 1)}px` }} />}
           </Show>
         </div>
-        <div class="relative" style={{ height: `${app.view().length * rowH()}px` }}>
+        <div class="relative" style={{ height: `${app.view().length * rowH() + barRoom()}px` }}>
           {/* Keyed by track id: an open cell editor stays with its row when rows scroll or re-sort. */}
           <For each={rows()} keyed={(t) => t.id}>
             {(t, i) => (
@@ -448,7 +540,7 @@ export function Table() {
                 role="row"
                 aria-rowindex={range().start + i() + 2}
                 aria-selected={app.selection().ids.has(t().id) ? "true" : "false"}
-                title={app.rowErrors[t().id]?.message}
+                data-tip={app.rowErrors[t().id]?.message}
                 class={[
                   "absolute left-0 flex w-max min-w-full items-center border-b border-border/40",
                   // The editing row sits above the rows after it, so the validation message is not covered.
@@ -456,15 +548,34 @@ export function Table() {
                   // A row whose thumbnail is hovered paints above the other rows, so the zoomed cover is not covered.
                   "has-[button:hover]:z-20",
                   app.selection().ids.has(t().id) ? "bg-primary/20" : app.rowErrors[t().id] ? "bg-destructive/10" : "hover:bg-accent",
-                  app.cursor() === t().id
-                    ? "shadow-[inset_2px_0_0_var(--color-primary)]"
-                    : app.rowErrors[t().id]
-                      ? "shadow-[inset_3px_0_0_var(--color-destructive)]"
-                      : { "shadow-[inset_3px_0_0_var(--color-warning)]": !!app.pending[t().id] },
+                  { "shadow-[inset_2px_0_0_var(--color-primary)]": app.cursor() === t().id },
                 ]}
                 style={{ height: `${rowH()}px`, transform: `translateY(${(range().start + i()) * rowH()}px)` }}
                 onClick={(e) => app.click(range().start + i(), { toggle: e.metaKey || e.ctrlKey, range: e.shiftKey })}
               >
+                <div class={lead}>
+                  <span
+                    role="img"
+                    aria-label={STATUS[status(t().id)].label}
+                    data-tip={STATUS[status(t().id)].label}
+                    class={["size-2 shrink-0 rounded-full", STATUS[status(t().id)].dot]}
+                  />
+                  <input
+                    type="checkbox"
+                    class="accent-primary"
+                    aria-label="Select row"
+                    tabindex={-1}
+                    checked={app.selection().ids.has(t().id)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={(e) => {
+                      // A tick adds or removes the row; Shift adds the range from the last tick.
+                      e.stopPropagation();
+                      app.click(range().start + i(), { toggle: true, range: e.shiftKey });
+                      const id = t().id;
+                      syncBox(e.currentTarget, () => [app.selection().ids.has(id), false]);
+                    }}
+                  />
+                </div>
                 <For each={app.columns()}>{(c) => <Cell column={c} track={t()} />}</For>
               </div>
             )}
@@ -477,6 +588,14 @@ export function Table() {
     </div>
   );
 }
+
+const STATUS = {
+  original: { label: "As opened", dot: "bg-muted-foreground/30" },
+  editing: { label: "Editing", dot: "bg-primary" },
+  unsaved: { label: "Unsaved edits", dot: "bg-warning" },
+  saved: { label: "Saved", dot: "bg-success" },
+  failed: { label: "Save failed", dot: "bg-destructive" },
+} as const;
 
 /** The text a rename removes, struck through in red, and the text it adds, in green. */
 function RenameDiff(props: { old: string; new: string }) {

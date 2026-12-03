@@ -151,15 +151,14 @@ fn corrupt_file_goes_to_error_list_and_import_continues() {
     );
     assert!(tracks.is_empty());
 
-    // After removal, a path can be imported again.
-    let first = ids.into_iter().next().unwrap();
-    lock(&session).remove(&[first]);
+    // After the list is cleared, the paths can be imported again.
+    lock(&session).clear();
     let (tracks, _, _) = run(
         &session,
         &[dir.path().to_path_buf()],
         &AtomicBool::new(false),
     );
-    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks.len(), 2);
 }
 
 #[test]

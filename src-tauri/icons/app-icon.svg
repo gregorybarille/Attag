@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Source of every icon: `npx tauri icon src-tauri/icons/app-icon.svg`.
+       Apple's grid: an 824 px rounded square centred on a 1024 px canvas. Flat, as in the ssix icon. -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#2E3E56"/>
+  <g transform="translate(512 512) rotate(-45) translate(-290 0)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- The tag, pointing left, with its hole. -->
+    <path d="M 0 0 L 130 -165 L 540 -165 Q 580 -165 580 -125 L 580 125 Q 580 165 540 165 L 130 165 Z" stroke="#F5C531" stroke-width="44"/>
+    <circle cx="138" cy="0" r="34" stroke="#F5C531" stroke-width="36"/>
+  </g>
+  <!-- A music note on the tag, upright. -->
+  <g transform="translate(560 470)" fill="#FFFFFF">
+    <rect x="34" y="-120" width="30" height="190" rx="15"/>
+    <path d="M 49 -105 C 70 -70 140 -60 120 10" fill="none" stroke="#FFFFFF" stroke-width="30" stroke-linecap="round"/>
+    <ellipse cx="10" cy="72" rx="58" ry="44" transform="rotate(-22 10 72)"/>
+  </g>
+</svg>

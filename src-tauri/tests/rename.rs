@@ -459,7 +459,9 @@ fn plain_rename_matches_preview_and_undoes() {
     )
     .unwrap();
     assert_eq!((summary.succeeded, summary.failed), (2, 0));
+    // The preview lists the changed rows; keep.ogg is unchanged.
     let mut want: Vec<String> = p.rows.iter().map(|r| r.new.clone()).collect();
+    want.push("keep.ogg".into());
     want.sort();
     assert_eq!(listing(&dir), want, "disk equals the preview");
     // Row ids stay; paths update in the session and the results.
@@ -1057,4 +1059,24 @@ fn preview_and_apply_read_unsaved_edits() {
     )
     .unwrap();
     assert_eq!(listing(&dir), vec!["Edited Song.mp3".to_string()]);
+}
+
+#[test]
+fn preview_sends_only_rows_that_change_or_have_an_issue() {
+    let (_dir, session, tracks) = setup(&[("sample.mp3", "a.mp3"), ("sample.mp3", "b.mp3")]);
+    let ids: Vec<_> = tracks.iter().map(|t| t.id).collect();
+    let r = rule(Target::FileName, Mode::ReplaceText, "a", "c");
+    let p = rename::preview(&session, &r, &ids, &Default::default(), &|| true).unwrap();
+    assert_eq!((p.changed, p.unchanged), (1, 1));
+    assert_eq!(p.rows.len(), 1);
+    assert_eq!(p.rows[0].new, "c.mp3");
+    // Two files wanting one name: both rows stay, unchanged or not, because of the conflict.
+    let r = rule(Target::FileName, Mode::ReplaceText, "b", "a");
+    let p = rename::preview(&session, &r, &ids, &Default::default(), &|| true).unwrap();
+    assert!(
+        p.rows
+            .iter()
+            .all(|row| row.new != row.old || !row.conflicts.is_empty() || !row.warnings.is_empty())
+    );
+    assert!(p.conflicts > 0 && !p.rows.is_empty());
 }

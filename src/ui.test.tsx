@@ -9,6 +9,8 @@ import type { RenameRule, SaveItem, Track } from "./types";
 
 type Channel = { cb: (e: unknown) => void };
 let tracks: Track[] = [];
+/** Rows whose save fails. */
+const failIds = new Set<number>();
 const calls: { cmd: string; args: Record<string, unknown> }[] = [];
 
 /** A stand-in for Rust's rename preview: plain text replace over the values with their edits. */
@@ -22,7 +24,8 @@ function preview(args: { rule: RenameRule; ids: number[]; edits: SaveItem[] }) {
     return { id, old, new: n, conflicts: [], warnings: [] };
   });
   const changed = rows.filter((r) => r.new !== r.old).length;
-  return { rows, changed, unchanged: rows.length - changed, conflicts: 0, error: null };
+  // Like Rust: only rows that change or have an issue are sent.
+  return { rows: rows.filter((r) => r.new !== r.old), changed, unchanged: rows.length - changed, conflicts: 0, error: null };
 }
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -42,6 +45,19 @@ vi.mock("@tauri-apps/api/core", () => ({
       return { imported: tracks.length, failed: 0, cancelled: false };
     }
     if (cmd === "rename_preview") return preview(args as never);
+    if (cmd === "save_tags") {
+      const items = args.items as SaveItem[];
+      const results = items.map((it) =>
+        failIds.has(it.id)
+          ? { id: it.id, track: null, error: { kind: "Write", message: "Read-only file" } }
+          : { id: it.id, track: tracks.find((t) => t.id === it.id)!, error: null },
+      );
+      const ch = args.onEvent as Channel;
+      ch.cb({ kind: "batch", results, done: results.length });
+      const summary = { succeeded: results.filter((r) => !r.error).length, failed: failIds.size, cancelled: false };
+      ch.cb({ kind: "finished", summary });
+      return summary;
+    }
     if (cmd === "history_list") return [];
     return null;
   },
@@ -119,6 +135,7 @@ async function load(list: Track[]) {
 
 beforeEach(() => {
   calls.length = 0;
+  failIds.clear();
   root = document.createElement("div");
   document.body.append(root);
   dispose = render(() => <App />, root);
@@ -191,27 +208,41 @@ describe("quick fills", () => {
 });
 
 describe("batch edit", () => {
-  it("opens from the toolbar for one row, hints how to select more, and can be closed after the selection is cleared", async () => {
+  it("opens from the selection bar for one row, and closes when the selection is cleared without reopening later", async () => {
     await load([track(1, "A"), track(2, "B")]);
+    expect(q('[role=toolbar][aria-label="Selected rows"]')).toBeNull();
     row(1).click();
     await settle();
-    expect(root.textContent).toContain("Shift-click more rows to edit them together");
+    expect(q('[role=toolbar][aria-label="Selected rows"]')?.textContent).toContain("1 selected");
     expect(root.textContent).not.toContain("Edit 1 file");
 
-    button("Edit selected files")!.click();
+    button("Edit tags")!.click();
     await settle();
     expect(root.textContent).toContain("Edit 1 file");
 
-    // Cmd/Ctrl+click on the only selected row clears the selection.
-    row(1).dispatchEvent(new MouseEvent("click", { bubbles: true, metaKey: true, ctrlKey: true }));
+    button("Clear selection")!.click();
     await settle();
     expect(root.textContent).not.toContain("Edit 1 file");
-    const toggle = button("Edit selected files")!;
-    expect(toggle.disabled).toBe(false);
-    toggle.click();
+    expect(q('[role=toolbar][aria-label="Selected rows"]')).toBeNull();
+    // Selecting one row again shows the bar but does not reopen the panel.
+    row(2).click();
     await settle();
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
-    expect(toggle.disabled).toBe(true);
+    expect(root.textContent).not.toContain("Edit 1 file");
+  });
+
+  it("stays open while the filter only hides the selected row", async () => {
+    await load([track(1, "Alpha"), track(2, "Beta")]);
+    row(1).click();
+    await settle();
+    button("Edit tags")!.click();
+    await settle();
+    const filter = q<HTMLInputElement>('input[aria-label="Filter rows"]')!;
+    type(filter, "Beta");
+    await settle(200);
+    expect(root.textContent).not.toContain("Edit 1 file");
+    type(filter, "");
+    await settle(200);
+    expect(root.textContent).toContain("Edit 1 file");
   });
 
   it("opens by itself for two rows and applies only the changed field to both", async () => {
@@ -238,6 +269,220 @@ describe("other tags", () => {
     await load([t]);
     const badge = cell(1, "Other tags").querySelector("span")!;
     expect(badge.textContent).toBe("ID3v1");
-    expect(badge.getAttribute("title")).toContain("Attag edits only its ID3v2 tag");
+    expect(badge.dataset.tip).toContain("Attag edits only its ID3v2 tag");
+  });
+});
+
+describe("column auto-fit", () => {
+  // happy-dom cannot measure text: 7 px per character stands in for the canvas.
+  beforeEach(() => {
+    HTMLCanvasElement.prototype.getContext = (() => ({ font: "", measureText: (t: string) => ({ width: t.length * 7 }) })) as never;
+  });
+  const width = (id: string) => root.querySelector<HTMLElement>("[role=grid]")!.parentElement!.style.getPropertyValue(`--w-${id}`);
+  const edge = (label: string) => root.querySelector(`[role=columnheader][aria-label="${label}"] [data-tip^="Drag to resize"]`)!;
+
+  it("double-clicking a header edge fits the longest value of all rows, unsaved edits included", async () => {
+    await load([track(1, "Short"), track(2, "A title of exactly thirty chars")]);
+    edge("Title").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await settle();
+    expect(width("title")).toBe(`${31 * 7 + 18}px`);
+
+    await editCell(1, "Title", "x".repeat(50));
+    edge("Title").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await settle();
+    expect(width("title")).toBe(`${50 * 7 + 18}px`);
+  });
+
+  it("fits to the header label when the values are shorter, and Alt+Enter on a header does the same", async () => {
+    await load([track(1, "A")]);
+    const h = root.querySelector<HTMLElement>('[role=columnheader][aria-label="Track number"]')!;
+    h.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true }));
+    await settle();
+    expect(width("track")).toBe(`${"Track number".length * 7 + 30}px`);
+  });
+});
+
+describe("disabled buttons", () => {
+  it("keep their tooltip text and still receive the pointer", async () => {
+    await load([track(1, "A")]);
+    const save = [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Save")!;
+    expect(save.disabled).toBe(true);
+    expect(save.dataset.tip).toContain("Save all edits");
+    expect(save.className).not.toContain("pointer-events-none");
+  });
+});
+
+describe("ticks", () => {
+  const box = (id: number) => row(id).querySelector<HTMLInputElement>('input[type=checkbox]')!;
+  it("Shift-tick adds the range from the last tick and keeps earlier ticks", async () => {
+    await load([track(1, "A"), track(2, "B"), track(3, "C"), track(4, "D")]);
+    box(1).click();
+    await settle();
+    box(3).click();
+    await settle();
+    box(4).dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true }));
+    await settle();
+    expect([1, 2, 3, 4].map((id) => row(id).getAttribute("aria-selected"))).toEqual(["true", "false", "true", "true"]);
+  });
+
+  it("make room under the last row while the selection bar shows", async () => {
+    await load([track(1, "A"), track(2, "B")]);
+    const body = () => q<HTMLElement>("[role=row][aria-rowindex='2']")!.parentElement!;
+    const before = parseInt(body().style.height);
+    box(1).click();
+    await settle();
+    expect(parseInt(body().style.height)).toBeGreaterThan(before + 40);
+  });
+
+  const all = () => q<HTMLInputElement>('[role=columnheader] ~ * input, input[aria-label="Select all rows"]')!;
+
+  it("ticking rows selects them, and the header box shows some, selects all and clears", async () => {
+    await load([track(1, "A"), track(2, "B"), track(3, "C")]);
+    box(1).click();
+    await settle();
+    box(3).click();
+    await settle();
+    expect(box(1).checked && box(3).checked && !box(2).checked).toBe(true);
+    expect(root.textContent).toContain("Edit 2 files");
+    expect(all().indeterminate).toBe(true);
+
+    all().click();
+    await settle();
+    expect([1, 2, 3].every((id) => box(id).checked)).toBe(true);
+    expect(all().checked).toBe(true);
+    expect(all().indeterminate).toBe(false);
+
+    all().click();
+    await settle();
+    expect([1, 2, 3].some((id) => box(id).checked)).toBe(false);
+    expect(all().checked).toBe(false);
+  });
+});
+
+describe("status dots", () => {
+  const dot = (id: number) => row(id).querySelector('[role=img]')!.getAttribute("aria-label");
+
+  it("shows as opened, editing, unsaved, saved and save failed", async () => {
+    await load([track(1, "A"), track(2, "B"), track(3, "C")]);
+    expect(dot(1)).toBe("As opened");
+
+    cell(1, "Title").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await settle();
+    expect(dot(1)).toBe("Editing");
+    const input = cell(1, "Title").querySelector("input")!;
+    type(input, "A2");
+    await settle();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle();
+    expect(dot(1)).toBe("Unsaved edits");
+
+    await editCell(2, "Title", "B2");
+    failIds.add(2);
+    // The Save button shows the unsaved count after its label.
+    [...root.querySelectorAll("button")].find((b) => /^Save\d/.test(b.textContent ?? ""))!.click();
+    await settle(50);
+    expect(dot(1)).toBe("Saved");
+    expect(dot(2)).toBe("Save failed");
+    expect(dot(3)).toBe("As opened");
+  });
+});
+
+describe("toolbar", () => {
+  it("puts library actions on top, table actions below, and Clear list, Log and History in the More menu", async () => {
+    await load([track(1, "A")]);
+    const names = (sel: string) => [...root.querySelectorAll(`${sel} button`)].map((b) => b.textContent?.trim() || b.getAttribute("aria-label"));
+    expect(names("header")).toEqual(["Open folder", "Open files", "More", "Settings", "Help"]);
+    expect(names("header + div")).toEqual(expect.arrayContaining(["Missing…", "Columns", "Power Rename", "Undo edit", "Redo edit"]));
+    expect(button("Remove from list")).toBeUndefined();
+    expect(button("Unsaved")).toBeUndefined();
+
+    button("More")!.click();
+    await settle();
+    expect(root.textContent).toContain("Clear listfiles stay on disk");
+    button("Logresults, failed files")!.click();
+    await settle();
+    expect(q("aside h2")?.textContent).toBe("Log");
+
+    button("Help")!.click();
+    await settle();
+    button("Keyboard shortcuts?")!.click();
+    await settle();
+    expect(root.textContent).toContain("Show this list");
+  });
+
+  it("labels every action with text; only well-known symbols are icon-only", async () => {
+    await load([track(1, "A")]);
+    row(1).click();
+    await settle();
+    const iconOnly = [...root.querySelectorAll<HTMLButtonElement>("header button, header + div button, [role=toolbar] button")]
+      .filter((b) => !b.textContent?.trim())
+      .map((b) => b.getAttribute("aria-label"));
+    expect(iconOnly.sort()).toEqual(["Clear selection", "Help", "More", "Redo edit", "Settings", "Undo edit"]);
+  });
+});
+
+describe("tooltips", () => {
+  const tooltip = () => document.querySelector("[role=tooltip]")?.textContent ?? null;
+  const hover = (el: Element) => el.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+  const leave = (el: Element) => el.dispatchEvent(new PointerEvent("pointerout", { bubbles: true }));
+
+  it("show after 300 ms, then at once for the next button, and point the element at the tip", async () => {
+    await load([track(1, "A")]);
+    const settings = button("Settings")!;
+    expect(settings.hasAttribute("title")).toBe(false);
+    hover(settings);
+    await settle(100);
+    expect(tooltip()).toBeNull();
+    await settle(250);
+    expect(tooltip()).toBe("Settings");
+    expect(settings.getAttribute("aria-describedby")).toBe(document.querySelector("[role=tooltip]")!.id);
+
+    leave(settings);
+    await settle();
+    expect(tooltip()).toBeNull();
+    expect(settings.hasAttribute("aria-describedby")).toBe(false);
+    hover(button("Help")!);
+    await settle();
+    expect(tooltip()).toBe("Help");
+  });
+
+  it("drop a tip the element no longer has, such as Unsaved edit after a save", async () => {
+    await load([track(1, "A")]);
+    await editCell(1, "Title", "B");
+    expect(cell(1, "Title").dataset.tip).toBe("Unsaved edit");
+    hover(cell(1, "Title"));
+    await settle(350);
+    expect(tooltip()).toBe("Unsaved edit");
+    leave(cell(1, "Title"));
+    [...root.querySelectorAll<HTMLButtonElement>("header + div button")].find((b) => /^Save\d/.test(b.textContent!.trim()))!.click();
+    await settle(50);
+    expect(cell(1, "Title").hasAttribute("data-tip")).toBe(false);
+    await settle(600);
+    hover(cell(1, "Title"));
+    await settle(350);
+    expect(tooltip()).toBeNull();
+  });
+
+  it("show on keyboard focus of the element itself, not of a field inside it", async () => {
+    await load([track(1, "A")]);
+    const wrap = document.createElement("div");
+    wrap.dataset.tip = "Outer";
+    const input = document.createElement("input");
+    wrap.append(input);
+    document.body.append(wrap);
+    input.focus();
+    await settle();
+    expect(tooltip()).toBeNull();
+    wrap.remove();
+  });
+
+  it("hide on press", async () => {
+    await load([track(1, "A")]);
+    hover(button("Settings")!);
+    await settle(350);
+    expect(tooltip()).toBe("Settings");
+    button("Settings")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    await settle();
+    expect(tooltip()).toBeNull();
   });
 });

@@ -22,10 +22,9 @@ export const MISSING_FIELDS: { field: MissingField; label: string }[] = [
 export interface QuickFilters {
   /** A row matches when any of these is missing. */
   missing: MissingField[];
-  unsaved: boolean;
 }
 
-export const NO_QUICK_FILTERS: QuickFilters = { missing: [], unsaved: false };
+export const NO_QUICK_FILTERS: QuickFilters = { missing: [] };
 
 const blank = (s: string | null) => s == null || s.trim() === "";
 
@@ -42,14 +41,7 @@ export function isMissing(t: Track, f: MissingField): boolean {
   }
 }
 
-/**
- * Whether a row passes every active quick filter. Like the text filter it
- * looks at the values on disk; `hasEdits` says whether the row has unsaved edits.
- */
-export function quickFilter(t: Track, q: QuickFilters, hasEdits: boolean): boolean {
-  if (q.missing.length && !q.missing.some((f) => isMissing(t, f))) return false;
-  if (q.unsaved && !hasEdits) return false;
-  return true;
+/** Whether a row passes the quick filter. Like the text filter it looks at the values on disk. */
+export function quickFilter(t: Track, q: QuickFilters): boolean {
+  return !q.missing.length || q.missing.some((f) => isMissing(t, f));
 }
-
-export const quickFilterCount = (q: QuickFilters) => Number(q.missing.length > 0) + Number(q.unsaved);
