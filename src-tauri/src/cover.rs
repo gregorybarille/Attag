@@ -22,9 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Thumbnail sizes in pixels, sharp at 2x: the table's cover column, and
-/// search candidates.
-pub const ROW_THUMB: u32 = 48;
+/// Thumbnail sizes in pixels, sharp at 2x: the table's cover column (up to
+/// the 160 px hover zoom), and search candidates.
+pub const ROW_THUMB: u32 = 320;
 pub const TILE_THUMB: u32 = 192;
 
 /// The front cover: the first picture typed as one, or in MP4 (no types) the first picture.

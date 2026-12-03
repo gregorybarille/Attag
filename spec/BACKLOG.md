@@ -8,7 +8,8 @@ spec before work starts.
   accept or reject.
 - Auto-tagging by audio fingerprint (AcoustID). Needs an AcoustID API key and
   an audio decoder bundled for every platform.
-- Fill tags from file names (for example `01 - Title` into track and title).
+- Fill tags from file names with patterns, beyond a leading track number
+  and title (built on 2026-12-03, see ARCHITECTURE.md).
 - Repair wrong text encodings (mojibake) and normalize Unicode.
 - Lyrics view and edit.
 - More fields: composer, comment, compilation flag, BPM, and so on.

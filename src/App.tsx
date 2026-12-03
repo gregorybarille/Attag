@@ -5,7 +5,7 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { AppContext, createAppState, logDetails, type LogEntry } from "./state";
 import { COLUMNS, COLUMN_BY_ID } from "./lib/columns";
 import { MISSING_FIELDS, NO_QUICK_FILTERS, quickFilterCount, type MissingField } from "./lib/filter";
-import type { Density, Theme } from "./lib/settings";
+import { MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, type Theme } from "./lib/settings";
 import { FIELD_LABELS, current, displayValue, parseValue, sameValue, type Field, type Value } from "./lib/edits";
 import { Icon } from "./icons";
 import { Table } from "./Table";
@@ -143,6 +143,17 @@ export function App() {
             </button>
             <span class="mx-1 h-5 w-px bg-border" />
             </Show>
+            <button
+              class={btn.icon}
+              aria-label="Edit selected files"
+              title="Edit the tags of the selected files together"
+              // Stays enabled while the panel is open, so it can still be closed after the selection is cleared.
+              disabled={app.selectedInView().length === 0 && app.panel() !== "batch"}
+              aria-pressed={app.panel() === "batch" ? "true" : "false"}
+              onClick={() => app.setPanel((p) => (p === "batch" ? null : "batch"))}
+            >
+              <Icon name="edit" />
+            </button>
             <button class={btn.icon} aria-label="Power Rename" title="Power Rename: rename files or change a tag with rules" aria-pressed={app.panel() === "rename" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "rename" ? null : "rename"))}>
               <Icon name="rename" />
             </button>
@@ -232,7 +243,8 @@ export function App() {
           <Show when={app.panel() === "settings"}>
             <SettingsPanel />
           </Show>
-          <Show when={!app.panel() && app.selectedInView().length >= 2}>
+          {/* Opens by itself for two or more rows; the toolbar button opens it for one row or in place of another panel. */}
+          <Show when={app.panel() === "batch" ? app.selectedInView().length >= 1 : !app.panel() && app.selectedInView().length >= 2}>
             <BatchPanel />
           </Show>
         </div>
@@ -257,6 +269,9 @@ export function App() {
           <span>
             <span class="text-foreground">{app.selectedInView().length}</span> selected
           </span>
+          <Show when={app.selectedInView().length === 1 && !app.panel()}>
+            <span class="truncate">{isMac ? "⌘-click" : "Ctrl+click"} or Shift-click more rows to edit them together</span>
+          </Show>
           <Show when={app.unsaved() > 0}>
             <span class="text-warning">
               <span class="font-medium">{app.unsaved()}</span> unsaved
@@ -649,7 +664,10 @@ function BatchPanel() {
     setDrafts({});
   };
   return (
-    <PanelShell title={`Edit ${rows().length} files`}>
+    <PanelShell
+      title={`Edit ${rows().length} ${rows().length === 1 ? "file" : "files"}`}
+      onClose={app.panel() === "batch" ? () => app.setPanel(null) : undefined}
+    >
       <form class="flex min-h-0 flex-1 flex-col" onSubmit={apply} novalidate>
         <div class="min-h-0 flex-1 space-y-3 overflow-auto px-5 py-4">
           <p class="text-xs text-muted-foreground">Only the fields you change are applied, to every selected file. Lists are separated by “;”.</p>
@@ -689,7 +707,7 @@ function BatchPanel() {
             Reset
           </button>
           <button type="submit" class={btn.primary} disabled={!canApply()}>
-            Apply to {rows().length} files
+            Apply to {rows().length} {rows().length === 1 ? "file" : "files"}
           </button>
         </div>
       </form>
@@ -744,11 +762,15 @@ function SettingsPanel() {
             </select>
           </label>
           <label class="block flex-1 text-xs text-muted-foreground">
-            Row density
-            <select class="mt-1 h-8 w-full rounded-md border bg-background px-2 text-foreground outline-none focus:ring-2 focus:ring-primary/30" value={app.density()} onChange={(e) => app.setDensity(e.currentTarget.value as Density)}>
-              <option value="compact">Compact</option>
-              <option value="comfortable">Comfortable</option>
-            </select>
+            Row height: {app.rowHeight()} px
+            <input
+              type="range"
+              class="mt-1 h-8 w-full accent-primary"
+              min={MIN_ROW_HEIGHT}
+              max={MAX_ROW_HEIGHT}
+              value={app.rowHeight()}
+              onInput={(e) => app.setRowHeight(e.currentTarget.valueAsNumber)}
+            />
           </label>
         </section>
         <label class="flex cursor-pointer items-start gap-3">

@@ -1,4 +1,5 @@
-import type { RenameRow, TrackId } from "../types";
+import type { RenameRow, RenameTarget, TrackId } from "../types";
+import type { ColumnId } from "./columns";
 import { parseValue, type Field, type Value } from "./edits";
 
 /** Phrases the "Remove bracketed junk" cleanup removes, in ( ) or [ ]. Editable in the panel. */
@@ -29,6 +30,65 @@ export function tagResults(rows: readonly RenameRow[], field: Field) {
     else values.set(r.id, p.value);
   }
   return { values, errors };
+}
+
+/**
+ * The track number a text starts with, and the text after it: "01 - Intro" → 1, "Intro";
+ * "[#29 - Album] Song" → 29, "[Album] Song"; "(12) Song" → 12, "Song".
+ * A number with no separator after it counts only when zero-padded or after "#" ("01 Intro", "#7 Song"),
+ * so titles like "99 Luftballons" are left alone. Null for a disc-track form ("1-01", "1.01"), a year,
+ * "1st", 0, or no leading number.
+ */
+export function splitTrack(text: string): { track: number; rest: string } | null {
+  const m = /^\s*([[(]?)\s*(#?)\s*(\d{1,3})(?![\p{L}\d])\s*([-–—._)\]]?)(\s*)/u.exec(text);
+  if (!m) return null;
+  const [all, bracket, hash, digits, sep, gap] = m;
+  const track = Number(digits);
+  const rest = text.slice(all.length);
+  if (track === 0) return null;
+  if (sep && !gap && /^\d/.test(rest)) return null;
+  if (!sep && !hash && !digits.startsWith("0")) return null;
+  // A bracket opened before the number stays unless the number closed it: "[#29 - A] B" keeps "[A] B".
+  const close = bracket === "[" ? "]" : bracket === "(" ? ")" : "";
+  const open = bracket && sep !== close ? bracket : "";
+  return { track, rest: (open + rest).trim() };
+}
+
+/** A file name without its extension. */
+export function stem(fileName: string): string {
+  const dot = fileName.lastIndexOf(".");
+  return dot > 0 ? fileName.slice(0, dot) : fileName;
+}
+
+/** Power Rename's live result for one table cell. */
+export interface RenameCell {
+  old: string;
+  new: string;
+  /** The first conflict (blocks Apply) or warning, shown as the cell's tooltip. */
+  problem?: string;
+  conflict: boolean;
+}
+/** The result for one table column, keyed by row; rows outside the rule's scope are absent. */
+export interface RenameView {
+  column: ColumnId;
+  rows: Map<TrackId, RenameCell>;
+}
+
+/** The table column that shows each target's result. */
+export const TARGET_COLUMN: Record<RenameTarget, ColumnId> = {
+  file_name: "fileName", title: "title", artists: "artist", album: "album", album_artist: "albumArtist",
+  date: "year", genres: "genre", track_no: "track", disc_no: "disc",
+};
+
+/** A preview as table cells. A tag value its field rejects counts as a conflict, as it blocks Apply. */
+export function renameView(rows: readonly RenameRow[], target: RenameTarget): RenameView {
+  const parseErrors = target === "file_name" ? null : tagResults(rows, target).errors;
+  const cells = new Map<TrackId, RenameCell>();
+  for (const r of rows) {
+    const conflict = parseErrors?.get(r.id) ?? r.conflicts[0]?.message;
+    cells.set(r.id, { old: r.old, new: r.new, problem: conflict ?? r.warnings[0]?.message, conflict: !!conflict });
+  }
+  return { column: TARGET_COLUMN[target], rows: cells };
 }
 
 /** Request numbers that keep growing across webview reloads (Rust keeps the highest one it saw). */

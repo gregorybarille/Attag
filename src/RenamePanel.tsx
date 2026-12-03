@@ -1,12 +1,10 @@
-import { For, Show, createEffect, createMemo, createSignal, onSettled, useContext } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, useContext } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { AppContext, errorMessage } from "./state";
-import type { CaseTransform, RenameMode, RenamePreview, RenameRow, RenameRule, RenameTarget, TrackId } from "./types";
-import type { Field } from "./lib/edits";
-import { cleanupPattern, nextSeq, tagResults } from "./lib/rename";
-import { diff } from "./lib/diff";
-import { visibleRange } from "./lib/virtual";
+import type { CaseTransform, RenameMode, RenamePreview, RenameRule, RenameTarget, TrackId } from "./types";
+import { current, type Field, type Value } from "./lib/edits";
+import { TARGET_COLUMN, cleanupPattern, nextSeq, renameView, splitTrack, stem, tagResults } from "./lib/rename";
 import { PanelShell, btn } from "./ui";
 import { MAX_PRESET_NAME, deletePreset, presetNameError, savePreset, type PresetRule } from "./lib/settings";
 
@@ -21,7 +19,6 @@ const MODES: [RenameMode, string][] = [
 const CASES: [CaseTransform, string][] = [
   ["none", "Keep case"], ["lower", "lowercase"], ["upper", "UPPERCASE"], ["title", "Title Case"], ["sentence", "Sentence case"],
 ];
-const ROW_H = 44;
 
 interface Request {
   rule: RenameRule;
@@ -38,7 +35,7 @@ const labelText = "mb-1 block text-xs text-muted-foreground";
 /** Power Rename (iteration 3): rules over file names or one tag field, previewed live by Rust. */
 export function RenamePanel() {
   const app = useContext(AppContext);
-  const [target, setTarget] = createSignal<RenameTarget>("file_name");
+  const [target, setTarget] = createSignal<RenameTarget>("title");
   const [mode, setMode] = createSignal<RenameMode>("replace_text");
   const [find, setFind] = createSignal("");
   const [replace, setReplace] = createSignal("");
@@ -48,7 +45,6 @@ export function RenamePanel() {
   const [collapse, setCollapse] = createSignal(false);
   const [caseTransform, setCaseTransform] = createSignal<CaseTransform>("none");
   const [dedupe, setDedupe] = createSignal(false);
-  const [changedOnly, setChangedOnly] = createSignal(false);
   const [editPhrases, setEditPhrases] = createSignal(false);
   // The newest preview, with the request it answers.
   const [latestPreview, setLatestPreview] = createSignal<{ request: Request; preview: RenamePreview } | null>(null);
@@ -107,13 +103,31 @@ export function RenamePanel() {
     const f = tagField();
     return p && f ? tagResults(p.rows, f) : null;
   });
+  // The result is shown in the table itself, in the target's column, while the panel is open.
+  createEffect(
+    () => {
+      const l = latestPreview();
+      return l && !l.preview.error ? renameView(l.preview.rows, l.request.rule.target) : null;
+    },
+    (view) => {
+      app.setRenameView(view);
+      return () => app.setRenameView(null);
+    },
+  );
+
+  const targetHidden = () => !app.columnIds().includes(TARGET_COLUMN[target()]);
+  // The preview is in the table; the panel names the rows that block Apply, so they can be found in a long list.
+  const conflictRows = createMemo(() => {
+    const out: { old: string; message: string }[] = [];
+    const parse = tags()?.errors;
+    for (const r of preview()?.rows ?? []) {
+      const message = parse?.get(r.id) ?? r.conflicts[0]?.message;
+      if (message) out.push({ old: r.old, message });
+    }
+    return out;
+  });
   const conflicts = () => (preview()?.conflicts ?? 0) + (tags()?.errors.size ?? 0);
   const ruleError = (f: "find" | "mode") => (preview()?.error?.field === f ? preview()!.error!.message : "");
-  const rows = createMemo(() => {
-    const p = preview();
-    if (!p) return [];
-    return changedOnly() ? p.rows.filter((r) => r.new !== r.old || r.conflicts.length) : p.rows;
-  });
   const hasDuplicates = createMemo(() => !!preview()?.rows.some((r) => r.conflicts.some((c) => c.kind === "Duplicate")));
   // Rules read the values on disk; say so when rows in scope have unsaved edits they would not see.
   const unsavedInScope = createMemo(() => {
@@ -150,6 +164,32 @@ export function RenamePanel() {
   function chooseTarget(t: RenameTarget) {
     setTarget(t);
     if (t !== "file_name" && mode() === "pattern") setMode("replace_text");
+  }
+  const [numbered, setNumbered] = createSignal<string | null>(null);
+  /**
+   * Fills tags from the number each title or file name starts with, as unsaved edits in one undo step:
+   * from the title, only the track number; from the file name, the track number and the rest as the title.
+   */
+  function fillFrom(source: "title" | "file") {
+    if (app.isWriting()) return void setNumbered("Wait until the current save or rename ends.");
+    const values = new Map<TrackId, Partial<Record<Field, Value>>>();
+    for (const id of ids()) {
+      const t = app.byId().get(id);
+      if (!t) continue;
+      const title = current(t, app.pending, "title");
+      const text = source === "file" ? stem(t.file_name) : typeof title === "string" ? title : "";
+      const found = splitTrack(text);
+      if (!found) continue;
+      values.set(id, source === "file" && found.rest ? { track_no: found.track, title: found.rest } : { track_no: found.track });
+    }
+    app.editRows(values);
+    const n = values.size;
+    const from = source === "file" ? "file name" : "title";
+    setNumbered(
+      n
+        ? `Set from ${n} ${from}${n === 1 ? "" : "s"}: check the table, then Save (or Undo).`
+        : `No ${from} starts with a track number.`,
+    );
   }
   function cleanup() {
     setMode("remove_match");
@@ -189,16 +229,6 @@ export function RenamePanel() {
     app.setPanel(null);
   }
 
-  let scroller!: HTMLDivElement;
-  const [scrollTop, setScrollTop] = createSignal(0);
-  const [height, setHeight] = createSignal(0);
-  onSettled(() => {
-    const ro = new ResizeObserver(() => setHeight(scroller.clientHeight));
-    ro.observe(scroller);
-    return () => ro.disconnect();
-  });
-  const range = createMemo(() => visibleRange(scrollTop(), height(), ROW_H, rows().length, 6));
-  const visible = createMemo(() => rows().slice(range().start, range().end));
 
   const usesFind = () => mode() !== "pattern";
   const regexMode = () => mode() === "replace_regex" || mode() === "keep_match" || (mode() === "remove_match" && regex());
@@ -206,7 +236,7 @@ export function RenamePanel() {
   return (
     <PanelShell title="Power Rename" onClose={() => app.setPanel(null)} wide>
       <form class="flex min-h-0 flex-1 flex-col" onSubmit={apply} novalidate>
-        <div class="max-h-[55%] shrink-0 space-y-3 overflow-auto border-b px-5 py-4">
+        <div class="min-h-0 flex-1 space-y-3 overflow-auto border-b px-5 py-4">
           <Presets
             current={() => {
               const { portable_warnings: _, ...r } = rule();
@@ -303,8 +333,24 @@ export function RenamePanel() {
           </label>
 
           <div>
-            <span class={labelText}>Quick cleanup</span>
-            <div class="flex items-center gap-2">
+            <span class={labelText}>Quick actions</span>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class={btn.outline}
+                onClick={() => fillFrom("title")}
+                title="Set the track number from the number each title starts with, such as [#29 - …] or 01 - …"
+              >
+                Track number from title
+              </button>
+              <button
+                type="button"
+                class={btn.outline}
+                onClick={() => fillFrom("file")}
+                title="Set the track number from the number each file name starts with, and the title from the rest: 01 - Intro.mp3 gives 1 and Intro"
+              >
+                Track number and title from file name
+              </button>
               <button type="button" class={btn.outline} onClick={cleanup} title="Fill in a rule that removes these phrases in ( ) or [ ]">
                 Remove bracketed junk
               </button>
@@ -312,6 +358,9 @@ export function RenamePanel() {
                 {editPhrases() ? "Done" : "Edit phrases"}
               </button>
             </div>
+            <Show when={numbered()}>
+              <span role="status" class="mt-1 block text-xs text-muted-foreground">{numbered()}</span>
+            </Show>
             <Show when={editPhrases()}>
               <textarea
                 class={[field, fieldOk, "mt-2 h-28 py-1.5 text-xs"]}
@@ -334,8 +383,29 @@ export function RenamePanel() {
               </span>
             </Show>
           </span>
-          <Check label="Changed only" checked={changedOnly()} onChange={setChangedOnly} />
         </div>
+        <Show when={targetHidden()}>
+          <p class="mx-5 mb-2 text-xs">
+            Changes show in the table's {TARGETS.find(([t]) => t === target())![1]} column, which is hidden.{" "}
+            <button type="button" class="text-primary hover:underline" onClick={() => app.toggleColumn(TARGET_COLUMN[target()])}>
+              Show it
+            </button>
+          </p>
+        </Show>
+        <Show when={conflictRows().length > 0}>
+          <ul class="mx-5 mb-2 max-h-28 space-y-0.5 overflow-auto text-xs" aria-label="Conflicts">
+            <For each={conflictRows().slice(0, 50)}>
+              {(c) => (
+                <li class="truncate" title={`${c.old}: ${c.message}`}>
+                  <span class="text-destructive">{c.message}</span> <span class="text-muted-foreground">· {c.old}</span>
+                </li>
+              )}
+            </For>
+            <Show when={conflictRows().length > 50}>
+              <li class="text-muted-foreground">and {conflictRows().length - 50} more</li>
+            </Show>
+          </ul>
+        </Show>
         <Show when={unsavedInScope() > 0}>
           <p class="mx-5 mb-2 rounded-md bg-warning/15 px-2.5 py-1.5 text-xs">
             {unsavedInScope()} {unsavedInScope() === 1 ? "file has" : "files have"} unsaved edits the rule does not see: it uses the
@@ -350,16 +420,6 @@ export function RenamePanel() {
             </button>
           </p>
         </Show>
-
-        <div ref={scroller} class="relative min-h-0 flex-1 overflow-auto border-t" onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
-          <div class="relative" style={{ height: `${rows().length * ROW_H}px` }}>
-            <For each={visible()} keyed={false}>
-              {(row, i) => (
-                <PreviewRow row={row()} top={(range().start + i) * ROW_H} parseError={tags()?.errors.get(row().id)} />
-              )}
-            </For>
-          </div>
-        </div>
 
         <div class="flex items-center justify-end gap-2 border-t px-5 py-3">
           <button type="submit" class={btn.primary} disabled={!canApply()}>
@@ -380,43 +440,6 @@ function Check(props: { label: string; checked: boolean; onChange: (v: boolean) 
   );
 }
 
-/** Old value over new value, with the changed middle highlighted; unchanged rows dimmed. */
-function PreviewRow(props: { row: RenameRow; top: number; parseError?: string }) {
-  const d = createMemo(() => diff(props.row.old, props.row.new));
-  const changed = () => props.row.new !== props.row.old;
-  const conflict = () => props.parseError ?? props.row.conflicts[0]?.message;
-  const warning = () => props.row.warnings[0]?.message;
-  const all = () => [props.parseError, ...props.row.conflicts.map((c) => c.message), ...props.row.warnings.map((w) => w.message)].filter(Boolean).join("\n");
-  return (
-    <div
-      class={[
-        "absolute left-0 w-full border-b border-border/40 px-5 py-1 text-xs",
-        { "opacity-45": !changed() && !conflict() },
-        conflict() ? "bg-destructive/10 shadow-[inset_3px_0_0_var(--color-destructive)]" : warning() ? "shadow-[inset_3px_0_0_var(--color-warning)]" : "",
-      ]}
-      style={{ height: `${ROW_H}px`, transform: `translateY(${props.top}px)` }}
-      title={all() || undefined}
-    >
-      <div class="truncate text-muted-foreground">
-        {d().prefix}
-        <span class="rounded-sm bg-destructive/15 text-destructive line-through">{d().removed}</span>
-        {d().suffix}
-      </div>
-      <div class="flex items-baseline gap-1.5">
-        <span class="min-w-0 truncate">
-          <Show when={changed()} fallback={props.row.old}>
-            {d().prefix}
-            <span class="rounded-sm bg-success/20 font-medium">{d().added}</span>
-            {d().suffix}
-          </Show>
-        </span>
-        <Show when={conflict() || warning()}>
-          <span class={["shrink-0 truncate", conflict() ? "text-destructive" : "text-warning"]}>{conflict() ?? warning()}</span>
-        </Show>
-      </div>
-    </div>
-  );
-}
 
 /** Saved rules: load one into the form, save the form under a name, delete one. Kept between launches. */
 function Presets(props: { current: () => PresetRule; onLoad: (r: PresetRule) => void }) {

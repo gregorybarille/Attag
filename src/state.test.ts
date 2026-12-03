@@ -183,6 +183,17 @@ describe("editing", () => {
     expect(app.unsaved()).toBe(0);
   });
 
+  it("editRows sets each row's own fields as one undo step", async () => {
+    const app = await withRows(2);
+    app.editRows(new Map([[1, { track_no: 1, title: "A" }], [2, { track_no: 2 }]]));
+    flush();
+    expect(app.pending[1]).toEqual({ track_no: 1, title: "A" });
+    expect(app.pending[2]).toEqual({ track_no: 2 });
+    app.undo();
+    flush();
+    expect(app.unsaved()).toBe(0);
+  });
+
   it("save sends only pending fields, clears saved rows and keeps failed ones marked", async () => {
     const app = await withRows(2);
     app.edit([1, 2], { title: "T" });
@@ -376,7 +387,7 @@ describe("settings", () => {
     const first = setup();
     await first.settingsLoaded;
     first.setTheme("dark");
-    first.setDensity("comfortable");
+    first.setRowHeight(48);
     first.moveColumn("title", 0);
     first.toggleColumn("genre");
     first.setColumnWidth("title", 333);
@@ -392,7 +403,7 @@ describe("settings", () => {
     await next.settingsLoaded;
     flush();
     expect(next.theme()).toBe("dark");
-    expect(next.density()).toBe("comfortable");
+    expect(next.rowHeight()).toBe(48);
     expect(next.columnIds()).toEqual(first.columnIds());
     expect(next.columnIds()[0]).toBe("title");
     expect(next.columnIds()).toContain("genre");
@@ -402,17 +413,17 @@ describe("settings", () => {
     expect(next.presets().map((p) => p.name)).toEqual(["Tidy"]);
   });
   it("a setting changed and changed back within the debounce saves the final value", async () => {
-    settingsFile = { density: "compact" };
+    settingsFile = { rowHeight: 26 };
     const app = setup();
     await app.settingsLoaded;
     flush();
-    app.setDensity("comfortable");
+    app.setRowHeight(40);
     flush();
     await new Promise((r) => setTimeout(r, 50));
-    app.setDensity("compact");
+    app.setRowHeight(26);
     flush();
     await new Promise((r) => setTimeout(r, 400));
-    expect((settingsFile as { density: string }).density).toBe("compact");
+    expect((settingsFile as { rowHeight: number }).rowHeight).toBe(26);
   });
   it("loading saves nothing, and an unreadable file is never overwritten by defaults", async () => {
     settingsFile = { theme: "dark" };

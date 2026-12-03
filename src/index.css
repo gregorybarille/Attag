@@ -33,7 +33,7 @@
     --primary-foreground: 0 0% 100%;
     --destructive-text: 0 72% 38%;
     --warning: 32 95% 35%;
-    --success: 142 60% 32%;
+    --success: 142 60% 26%;
     color-scheme: light;
   }
   /* The theme setting sets data-theme on <html>; "system" leaves it unset and follows the OS. */

@@ -32,8 +32,8 @@ export function formatDuration(ms: number): string {
 
 export const COLUMNS: Column[] = [
   { id: "cover", label: "Cover", width: 28, icon: true, text: () => "", sortKey: (t) => (t.has_cover ? 1 : 0) },
-  { id: "tags", label: "Tags", width: 28, icon: true, text: () => "", sortKey: (t) => t.other_tags.length },
-  { id: "track", label: "#", width: 48, numeric: true, field: "track_no", text: (t) => num(t.track_no), sortKey: (t) => t.track_no },
+  { id: "tags", label: "Other tags", width: 72, icon: true, text: () => "", sortKey: (t) => t.other_tags.length },
+  { id: "track", label: "Track number", width: 112, numeric: true, field: "track_no", text: (t) => num(t.track_no), sortKey: (t) => t.track_no },
   { id: "title", label: "Title", width: 260, field: "title", text: (t) => t.title ?? "", sortKey: (t) => t.title },
   { id: "artist", label: "Artist", width: 200, field: "artists", text: (t) => join(t.artists), sortKey: (t) => join(t.artists) || null },
   { id: "album", label: "Album", width: 200, field: "album", text: (t) => t.album ?? "", sortKey: (t) => t.album },

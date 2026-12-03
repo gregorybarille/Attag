@@ -183,7 +183,7 @@ values that were sent, so an edit made meanwhile stays pending.
   front cover exists.
 - **Images never cross IPC** (SPEC 5.10). Rust serves them on the `cover:`
   scheme (`register_asynchronous_uri_scheme_protocol`): `thumb/<id>/<hash>`
-  (48 px JPEG), `full/<id>/<hash>`, `candthumb/<key>` (192 px) and
+  (320 px JPEG, sharp at 2x up to the 160 px hover zoom), `full/<id>/<hash>`, `candthumb/<key>` (192 px) and
   `cand/<key>` for downloaded candidates. The frontend builds URLs with
   `convertFileSrc(path, "cover")` (`cover://localhost/...` on macOS,
   `http://cover.localhost/...` on Linux); the CSP's `img-src` allows both.
@@ -316,7 +316,28 @@ values that were sent, so an edit made meanwhile stays pending.
    so save, rename, save can be undone all the way. `OperationInfo.kind` tells the
    frontend a rename from a save: undoing a rename re-reads no tags, so it
    leaves the rows' other errors (such as changed on disk) in place. Rename lines go to `writes.log` too.
-6. Apply on a tag field fetches a fresh preview (Rust again), parses each new
+6. The preview shows in the table, not in a list in the panel: the panel
+   turns its newest preview into a `RenameView` (`renameView` in
+   `lib/rename.ts`: the target's column and a cell per row in scope) and puts
+   it in app state while it is open. That column's changed cells show the
+   removed text struck through in red and the added text in green; a
+   conflict gives the cell a red background, a warning a yellow underline,
+   and the message is the cell's tooltip. When the target or the panel
+   opens, the table scrolls sideways to bring that column into view (the
+   column order is not changed); if the column is hidden the panel offers to
+   show it. The panel lists the rows with conflicts (message and old value,
+   first 50), so rows that block Apply can be found in a long list. Removed
+   and added text carry screen-reader labels and no tinted background, so
+   they keep 4.5:1 contrast on selected rows. "Track number from title"
+   sets the track number of each row in scope from the number its title
+   starts with; "Track number and title from file name" sets the track number from
+   the number the file name starts with and the title from the rest
+   (`splitTrack`: `01 - Intro` → 1, "Intro"; `[#29 - A] B` → 29, "[A] B"). A
+   number with no separator after it counts only when zero-padded or after
+   `#`, so "99 Luftballons" is left alone; disc-track forms (`1-01`, `1.01`),
+   years and `1st` are skipped. Both work on the rows in scope and add unsaved edits in
+   one undo step (`editRows`).
+7. Apply on a tag field fetches a fresh preview (Rust again), parses each new
    text with the cell editor's `parseValue` (rows it rejects, such as a
    non-number for Track, are conflicts), and sets the values as pending
    edits in one undo step. They reach disk on Save.
@@ -327,7 +348,7 @@ values that were sent, so an edit made meanwhile stays pending.
   on macOS, `~/.config/local.attag.app` on Linux): `settings.json` belongs to
   the frontend, `window.json` to Rust. Two files, so neither side can
   overwrite the other's keys.
-- **settings.json** holds theme, density, visible columns in order, widths,
+- **settings.json** holds theme, row height (22 to 96 px; an old `density` maps to 26 or 32), visible columns in order, widths,
   sort, last dialog folder, safe mode, cover size and quality, the
   portable-names warning, cleanup phrases and Power Rename presets. Rust
   stores and returns it without reading it. `parseSettings` (`lib/settings.ts`)
@@ -398,7 +419,7 @@ window (`onCloseRequested`).
 
 ## Table
 
-- Fixed row height: 26 px (compact) or 32 px (comfortable density). `visibleRange()` computes `[start, end)` from
+- Fixed row height, set by the Settings slider (22 to 96 px, default 26). The cover thumbnail is the row height minus 6 px and the cover column widens to fit it; hovering a thumbnail for 150 ms zooms it to about 160 px (CSS `scale`), and the row whose thumbnail is hovered rises above the other rows (not above the sticky header) so the zoom is not covered. The zoom grows downward near the header and upward near the bottom edge, so the scroll area does not clip it. `visibleRange()` computes `[start, end)` from
   `scrollTop` and the viewport height (from a ResizeObserver), plus 8 rows of
   overscan. Rows are absolutely positioned with `translateY` inside a spacer
   of full height.
@@ -449,7 +470,8 @@ window (`onCloseRequested`).
 - **Bundle identifier**: `local.attag.app`.
 - **Primary tag only** (SPEC 5.4): a file whose only tag is a secondary type
   (for example an MP3 with only ID3v1, or a WAV with only RIFF INFO) shows
-  empty fields; the extra tag types appear in the Tags indicator.
+  empty fields; the extra tag types appear in the "Other tags" column (for
+  example `ID3v1`), whose tooltip says Attag edits only the main tag.
 - **Date** comes from `RecordingDate`, falling back to `Year`.
 - **Cover providers**: only MusicBrainz with the Cover Art Archive. The
   spec named iTunes Search and Deezer as fallbacks; their terms (read
@@ -510,6 +532,23 @@ window (`onCloseRequested`).
   `data-theme` on `<html>`, which overrides the media query.
 - **Presets** save the rule without the portable-names warning (a setting).
   Saving under an existing name replaces that preset; the form says so.
+- **Rename preview in the table (owner's decision, 2026-12-03, changing
+  iteration 3 "Preview list")**: changes show in the table cells instead of
+  an old-over-new list under the rule form; the "Changed only" option went
+  with the list.
+- **Batch edit panel**: opens by itself when two or more rows are selected
+  and no other panel is open (iteration 2). The toolbar's "Edit selected
+  files" button also opens it for one row or in place of another panel; that
+  panel has a close button. With one row selected and no panel, the status
+  bar says how to select more rows to edit them together.
+- **Track and title from file names (owner's decision, 2026-12-03, taking
+  part of a backlog item)**: only a leading track number and the rest as
+  the title; other patterns stay in the backlog.
+- **Power Rename opens on Title** (owner's decision, 2026-12-03): the
+  preview then shows in the Title cells; File name stays in the menu.
+- **Row height slider (owner's decision, 2026-12-03, changing iteration 5
+  "density")**: a continuous row height replaces Compact/Comfortable, so
+  thumbnails can be made larger.
 - **Undo is not cancellable**: an operation half undone could not be undone
   again, and a restore is as fast as a save.
 - **Session generation**: `clear` bumps a counter; an import started before

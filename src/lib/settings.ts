@@ -5,7 +5,6 @@ import { parseMaxDim, parseQuality } from "./cover";
 import type { SortDir } from "./sort";
 
 export type Theme = "system" | "light" | "dark";
-export type Density = "compact" | "comfortable";
 /** A Power Rename rule saved under a name. The portable-names warning is a setting, not part of the rule. */
 export type PresetRule = Omit<RenameRule, "portable_warnings">;
 export interface Preset {
@@ -15,7 +14,8 @@ export interface Preset {
 
 export interface Settings {
   theme: Theme;
-  density: Density;
+  /** Table row height in px; the cover thumbnail grows with it. */
+  rowHeight: number;
   /** Visible columns, in display order. */
   columns: ColumnId[];
   widths: Partial<Record<ColumnId, number>>;
@@ -31,7 +31,7 @@ export interface Settings {
 
 export const DEFAULT_SETTINGS: Settings = {
   theme: "system",
-  density: "compact",
+  rowHeight: 26,
   columns: DEFAULT_VISIBLE,
   widths: {},
   sort: null,
@@ -46,6 +46,8 @@ export const DEFAULT_SETTINGS: Settings = {
 
 export const MIN_WIDTH = 24;
 export const MAX_WIDTH = 2000;
+export const MIN_ROW_HEIGHT = 22;
+export const MAX_ROW_HEIGHT = 96;
 
 const TARGETS: RenameTarget[] = ["file_name", "title", "artists", "album", "album_artist", "date", "genres", "track_no", "disc_no"];
 const MODES: RenameMode[] = ["replace_text", "replace_regex", "keep_match", "remove_match", "pattern"];
@@ -110,7 +112,7 @@ export function parseSettings(raw: unknown): Settings {
   }
   return {
     theme: oneOf(raw.theme, ["system", "light", "dark"] as const, d.theme),
-    density: oneOf(raw.density, ["compact", "comfortable"] as const, d.density),
+    rowHeight: parseRowHeight(raw),
     columns: columns.length ? columns : d.columns,
     widths,
     sort,
@@ -122,6 +124,13 @@ export function parseSettings(raw: unknown): Settings {
     cleanupPhrases: phrases ?? d.cleanupPhrases,
     presets,
   };
+}
+
+/** The saved row height; files from before the slider kept a density, which maps to its old height. */
+function parseRowHeight(raw: Obj): number {
+  const h = raw.rowHeight;
+  if (typeof h === "number" && Number.isFinite(h)) return Math.min(MAX_ROW_HEIGHT, Math.max(MIN_ROW_HEIGHT, Math.round(h)));
+  return raw.density === "comfortable" ? 32 : DEFAULT_SETTINGS.rowHeight;
 }
 
 export const MAX_PRESET_NAME = 60;
