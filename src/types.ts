@@ -47,6 +47,47 @@ export interface ImportSummary {
 }
 
 export interface AppError {
-  kind: "Busy" | "Task";
+  kind: "Busy" | "Stale" | "Task";
   message: string;
+}
+
+/** Field names match `Track`; value types match the Rust `FieldEdit`. */
+export type FieldEdit =
+  | { field: "track_no" | "track_total" | "disc_no" | "disc_total"; value: number | null }
+  | { field: "title" | "album_artist" | "album" | "date"; value: string | null }
+  | { field: "artists" | "genres"; value: string[] };
+
+export interface SaveItem {
+  id: TrackId;
+  edits: FieldEdit[];
+}
+
+export interface FileError {
+  kind: "ChangedOnDisk" | "Missing" | "Write";
+  message: string;
+}
+
+/** On success `track` is the file read back; for undo, `id` is 0 if the row is gone. */
+export interface FileResult {
+  id: TrackId;
+  track: Track | null;
+  error: FileError | null;
+}
+
+export interface TaskSummary {
+  succeeded: number;
+  failed: number;
+  cancelled: boolean;
+}
+
+export type TaskEvent =
+  | { kind: "started"; total: number }
+  | { kind: "batch"; results: FileResult[]; done: number }
+  | { kind: "finished"; summary: TaskSummary };
+
+export interface OperationInfo {
+  id: number;
+  label: string;
+  files: number;
+  time_ms: number;
 }

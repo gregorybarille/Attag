@@ -242,3 +242,25 @@ fn import_ends_with_a_finished_event() {
     );
     assert!(matches!(last, Some(ImportEvent::Finished { summary }) if summary.imported == 1));
 }
+
+#[test]
+fn an_import_running_when_the_list_is_cleared_adds_nothing_to_the_new_session() {
+    // A webview reload clears the session while an import from the old page runs.
+    let dir = TempDir::new();
+    dir.copy("sample.mp3", "a.mp3");
+    dir.copy("sample.flac", "b.flac");
+    let session = Mutex::new(Session::default());
+    let mut rows = 0;
+    import::run(
+        &session,
+        &[dir.path().to_path_buf()],
+        &AtomicBool::new(false),
+        |e| match e {
+            ImportEvent::Started { .. } => lock(&session).clear(),
+            ImportEvent::Batch { tracks, .. } => rows += tracks.len(),
+            _ => {}
+        },
+    );
+    assert_eq!(lock(&session).paths().len(), 0);
+    assert_eq!(rows, 0);
+}

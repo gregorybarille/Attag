@@ -14,14 +14,18 @@ src/                    Frontend (Solid 2, TypeScript, Tailwind 4)
   state.ts              App state (signals/memos) and actions; IPC calls
   types.ts              IPC payload types, mirrors src-tauri/src/model.rs by hand
   icons.tsx             A few inlined Lucide icons (no icon package)
-  lib/                  Pure logic, unit tested: columns, sort, filter, virtual, selection
+  lib/                  Pure logic, unit tested: columns, sort, filter, virtual, selection,
+                        edits (pending edits, undo/redo history, input parsing)
 src-tauri/src/          Backend (Rust, Tauri 2)
   lib.rs                Builder: plugins, state, command list
   commands.rs           Tauri commands and AppState
   import.rs             Import pipeline (scan -> parallel read -> streamed batches)
+  save.rs               Save tags, undo and reload: parallel, streamed, journaled
+  write.rs              Lossless tag writes and restores with lofty (SPEC 5.5)
+  log.rs                Append-only log of every tag write
   scan.rs               Folder walk and filtering
   read.rs               Tag and property reading with lofty
-  session.rs            TrackId -> path/size/mtime map
+  session.rs            TrackId -> path/size/mtime map, and the journal of applied operations
   model.rs              IPC payload types (source of truth)
   error.rs              AppError, serialized as { kind, message }
 src-tauri/examples/make_fixtures.rs   Writes tags into the fixture corpus
@@ -33,12 +37,25 @@ tests/fixtures/                       One tagged file per format + corrupt.mp3
 
 | Command | Args | Returns | Notes |
 |---|---|---|---|
-| `import_paths` | `paths: string[]`, `onEvent: Channel<ImportEvent>` | `ImportSummary` | Runs in `spawn_blocking`; one import at a time (`Busy` otherwise) |
-| `cancel_import` | — | — | Sets a flag checked before each walked entry and each file |
+| `import_paths` | `paths: string[]`, `onEvent: Channel<ImportEvent>` | `ImportSummary` | Long task (see below) |
+| `save_tags` | `items: { id, edits: FieldEdit[] }[]`, `safe: bool`, `onEvent: Channel<TaskEvent>` | `TaskSummary` | Long task; journals one "Save tags" operation |
+| `undo_operation` | `id`, `safe: bool`, `onEvent: Channel<TaskEvent>` | `TaskSummary` | Long task; `Stale` unless `id` is the newest operation; not cancellable |
+| `history_list` | — | `OperationInfo[]` | Newest first |
+| `reload_tracks` | `ids: number[]` | `FileResult[]` | Long task; re-reads files skipped as `ChangedOnDisk` |
+| `cancel_task` | — | — | Sets a flag checked before each walked entry and each file |
 | `remove_tracks` | `ids: number[]` | — | Forgets ids in the session; never touches files |
 | `clear_tracks` | — | — | Empties the session; also called when the frontend starts, so a webview reload cannot leave Rust holding rows the UI lost |
 
-Plugin permissions: `core:default`, `dialog:allow-open`. No filesystem plugin.
+Long tasks run in `spawn_blocking`, one at a time across import, save, undo
+and reload (`Busy` otherwise).
+
+Plugin permissions: `core:default`, `core:window:allow-destroy` (the window
+closes itself after the unsaved-edits check), `dialog:allow-open`,
+`dialog:allow-message` (confirmation dialogs). No filesystem plugin.
+
+Errors: commands return `AppError { kind, message }` with kind `Busy`,
+`Stale` or `Task`. Per-file save and undo failures are `FileError` with kind
+`ChangedOnDisk`, `Missing` or `Write`.
 
 ## Events (channel)
 
@@ -49,7 +66,13 @@ Plugin permissions: `core:default`, `dialog:allow-open`. No filesystem plugin.
 - `finished { summary }`, always last. The frontend ends an import on this
   event, not on the command's reply: Tauri fetches channel payloads over 8 KB
   in a second round trip, so the reply can overtake the last batches, while
-  channel messages keep their order.
+  channel messages keep their order. If `finished` has not come 3 s after the
+  reply (a lost message), the reply's summary is used.
+
+`TaskEvent` (save and undo) has the same shape: `started { total }`,
+`batch { results: FileResult[], done }` every 64 files, `finished { summary }`.
+A `FileResult` carries the row id and either the file read back after the
+write or an error.
 
 ## Data flow: import
 
@@ -70,6 +93,50 @@ Plugin permissions: `core:default`, `dialog:allow-open`. No filesystem plugin.
    and a file that later imports removes it.
 6. A drop or open during an import is queued and starts when it ends.
 
+## Data flow: save and undo
+
+1. Pending edits are a store keyed by row id (`Pending` in `lib/edits.ts`).
+   The frontend sends each edited row's changed fields, nothing else.
+2. `save::save` checks each file's size and modified time against the
+   session (`ChangedOnDisk` otherwise), then `write::save`:
+   - opens the file as its concrete lofty type (`MpegFile`, `FlacFile`, ...),
+     takes the primary tag out as its concrete type (`Id3v2Tag`,
+     `VorbisComments`, `Ilst`), or an empty one of the format's default type;
+   - ID3v2 and MP4: `split_tag()` into a generic `Tag` plus a remainder
+     holding everything the generic model cannot, edits only the changed keys
+     on the generic part (`remove_key` then one item per value, so lists use
+     the format's native multi-value form), and `merge_tag()`s it back;
+   - Vorbis comments (FLAC, Ogg, Opus): edited directly. lofty's Vorbis merge
+     turns ENCODER into the vendor string (dropping the item), renames alias
+     keys (TOTALTRACKS to TRACKTOTAL, ORGANIZATION to LABEL) and reorders
+     values, so the item list is rebuilt in its original order with only the
+     edited keys (and their aliases, such as TOTALTRACKS or ALBUM ARTIST)
+     replaced;
+   - saves the whole concrete file, so other tags and FLAC picture blocks are
+     written back as read. ID3v2.3 tags stay 2.3 (`WriteOptions::use_id3v23`).
+3. Safe mode writes to `.<name>.attag-tmp` in the same folder (a full copy),
+   `fsync`s it and renames it over the original; the temp file is removed on
+   failure. In place is the default.
+4. Each written file is read back; its size and modified time go into the
+   session and the row is replaced. Failed rows keep their pending edits and
+   show the error. One journal entry per save holds, per written file, the
+   previous primary tag in full (concrete type, unknown frames included)
+   minus picture data (APIC frames, the covr atom or Vorbis pictures, removed
+   through the concrete type), and the size and time after the write.
+   Every write attempt is appended to `writes.log` in the app log folder
+   (`<unix ms> save|undo ok|<error kind> <path> [message]`).
+5. Undo takes the newest operation, skips files whose size or time changed
+   since (`ChangedOnDisk`), and puts the previous tag back with the file's
+   current pictures (a save never changes pictures, so the journal does not
+   hold image bytes in memory). A file that had no tag before has its tag
+   removed (for a FLAC with PICTURE blocks, by saving the file without its
+   comment block, since lofty's `remove_from_path` drops the pictures too).
+   Rows still in the list are replaced with the restored files. Each entry
+   also records the file's size and time just before its write; an older
+   entry that matched that state takes the restored file's new size and
+   time, so a file saved twice can have both saves undone in turn, while an
+   older entry made stale by an outside change stays stale and is skipped.
+
 ## Frontend state
 
 `createAppState()` (in `state.ts`) is created once in `App` and shared through
@@ -77,6 +144,23 @@ Plugin permissions: `core:default`, `dialog:allow-open`. No filesystem plugin.
 `sortRows(filterRows(tracks, query, visibleColumns), sort)`.
 `selectedInView` is the selected ids that the current view shows; the status
 bar count and "Remove from list" use it, so hidden rows are never acted on.
+
+Pending edits are a store (`pending[id][field]`), so a cell edit updates only
+that cell and its row marker. The undo history is a list of steps, each a list
+of `{ id, field, before, after }`; a batch edit over many rows and fields is one
+step. Saving a row drops it from every step, since its old values are no longer
+pending. Sorting and filtering use the values on disk, so an edit never moves
+rows; the new value sorts after it is saved.
+
+While a save or undo runs, editing, undo, redo, revert and remove are
+disabled: those tasks replace rows and clear pending edits as results arrive.
+During an import, editing goes on (an import only adds rows); clear waits. A cell editor left with its text unchanged commits nothing (no
+trimming or list re-splitting of stored values).
+
+`runTask` in `state.ts` runs every streaming command: busy flag, progress,
+summary message, and a queue for files dropped during a task. Clearing the
+list or removing rows with unsaved edits asks first, and so does closing the
+window (`onCloseRequested`).
 
 ## Table
 
@@ -95,6 +179,15 @@ bar count and "Remove from list" use it, so hidden rows are never acted on.
   150 ms.
 - Grid semantics: `role=grid` with `aria-rowcount`, rows carry
   `aria-rowindex` and `aria-selected`.
+- Editing: F2 or Enter edits the active cell of the cursor row, double-click
+  edits a cell. Enter commits, Esc cancels, Tab and Shift+Tab commit and move
+  across editable columns, wrapping rows. Invalid text shows a message under
+  the cell and cannot be committed; clicking away keeps valid text and drops
+  invalid text. Editable columns name their field (`Column.field`); Year
+  edits the full date.
+- Markers: an edited cell has a warning background, a row with edits a
+  warning bar on the left, a row whose save failed a red bar and its error as
+  the row's tooltip.
 
 ## Decisions
 
@@ -112,7 +205,26 @@ bar count and "Remove from list" use it, so hidden rows are never acted on.
   thumbnail cache in iteration 4.
 - **Errors** from the folder walk (for example permission denied) go to the
   same error list as parse failures.
-- **Frontend tests** use Vitest (pure logic only, node environment).
+- **Frontend tests** use Vitest in the node environment: the pure logic in
+  `src/lib`, and `state.test.ts` for the import and editing flows with
+  mocked IPC. In test mode `vite.config.ts` aliases `solid-js` to its browser
+  build, because Node resolves it to the server build, where signals and
+  stores do not react.
+- **Track and disc totals**: ID3v2 (`TRCK`, `TPOS`) and MP4 (`trkn`, `disk`)
+  store the number and the total in one frame. A total without a number is
+  written by lofty as `0/total` and reads back as number 0.
+- **ID3v2 frame order** after a write is not stable between two identical
+  writes (lofty); the order has no meaning in ID3v2. Tests compare tags as
+  frame lists sorted by key (stable, so the order of values within one key
+  is still checked), not bytes.
+- **Dependencies for iteration 3** (asked 2026-12-03): `icu_normalizer` for
+  Unicode normalization in name comparison and `libc` for
+  `pathconf(_PC_CASE_SENSITIVE)`, both already in the tree through Tauri.
+- **Undo is not cancellable**: an operation half undone could not be undone
+  again, and a restore is as fast as a save.
+- **Session generation**: `clear` bumps a counter; an import started before
+  a clear stops adding rows (a webview reload clears the session while an
+  import from the old page may still run).
 - **UI**: flat slate theme modelled on the owner's ssix app (monospace UI
   font, blue primary, 1 px borders), light and dark following the system.
   Theme tokens are HSL variables in `src/index.css`.
@@ -122,4 +234,10 @@ bar count and "Remove from list" use it, so hidden rows are never acted on.
 - `cargo test` copies fixtures into a fresh temp dir per test; fixtures are
   never written. `tests/import.rs` has an ignored benchmark:
   `ATTAG_BENCH_DIR=<folder> cargo test --release --test import -- --ignored --nocapture`.
-- `npm test` runs the pure-logic tests in `src/lib/*.test.ts`.
+- `tests/write.rs` checks every fixture format: editing the title leaves every
+  other frame, item and picture (bytes included) identical, in both write
+  modes; lists round-trip; a file without a tag gets the default type; restore
+  is exact. `tests/save.rs` covers the batch (changed and read-only files do
+  not stop it), safe mode equivalence, undo, cancel and reload, plus an
+  ignored benchmark: `cargo test --release --test save -- --ignored --nocapture`.
+- `npm test` runs `src/lib/*.test.ts` and `src/state.test.ts`.

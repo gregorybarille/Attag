@@ -1,4 +1,5 @@
 import type { Track } from "../types";
+import type { Field } from "./edits";
 
 export type ColumnId =
   | "cover" | "tags" | "track" | "title" | "artist" | "album" | "albumArtist" | "year"
@@ -11,6 +12,8 @@ export interface Column {
   /** Indicator columns show a mark, not text; they are not searched. */
   icon?: boolean;
   numeric?: boolean;
+  /** The tag field the cell edits, if editable. */
+  field?: Field;
   text: (t: Track) => string;
   sortKey: (t: Track) => string | number | null;
 }
@@ -30,14 +33,14 @@ export function formatDuration(ms: number): string {
 export const COLUMNS: Column[] = [
   { id: "cover", label: "Cover", width: 28, icon: true, text: () => "", sortKey: (t) => (t.has_cover ? 1 : 0) },
   { id: "tags", label: "Tags", width: 28, icon: true, text: () => "", sortKey: (t) => t.other_tags.length },
-  { id: "track", label: "#", width: 48, numeric: true, text: (t) => num(t.track_no), sortKey: (t) => t.track_no },
-  { id: "title", label: "Title", width: 260, text: (t) => t.title ?? "", sortKey: (t) => t.title },
-  { id: "artist", label: "Artist", width: 200, text: (t) => join(t.artists), sortKey: (t) => join(t.artists) || null },
-  { id: "album", label: "Album", width: 200, text: (t) => t.album ?? "", sortKey: (t) => t.album },
-  { id: "albumArtist", label: "Album artist", width: 160, text: (t) => t.album_artist ?? "", sortKey: (t) => t.album_artist },
-  { id: "year", label: "Year", width: 56, numeric: true, text: year, sortKey: (t) => (year(t) ? Number(year(t)) : null) },
-  { id: "genre", label: "Genre", width: 120, text: (t) => join(t.genres), sortKey: (t) => join(t.genres) || null },
-  { id: "disc", label: "Disc", width: 48, numeric: true, text: (t) => num(t.disc_no), sortKey: (t) => t.disc_no },
+  { id: "track", label: "#", width: 48, numeric: true, field: "track_no", text: (t) => num(t.track_no), sortKey: (t) => t.track_no },
+  { id: "title", label: "Title", width: 260, field: "title", text: (t) => t.title ?? "", sortKey: (t) => t.title },
+  { id: "artist", label: "Artist", width: 200, field: "artists", text: (t) => join(t.artists), sortKey: (t) => join(t.artists) || null },
+  { id: "album", label: "Album", width: 200, field: "album", text: (t) => t.album ?? "", sortKey: (t) => t.album },
+  { id: "albumArtist", label: "Album artist", width: 160, field: "album_artist", text: (t) => t.album_artist ?? "", sortKey: (t) => t.album_artist },
+  { id: "year", label: "Year", width: 56, numeric: true, field: "date", text: year, sortKey: (t) => (year(t) ? Number(year(t)) : null) },
+  { id: "genre", label: "Genre", width: 120, field: "genres", text: (t) => join(t.genres), sortKey: (t) => join(t.genres) || null },
+  { id: "disc", label: "Disc", width: 48, numeric: true, field: "disc_no", text: (t) => num(t.disc_no), sortKey: (t) => t.disc_no },
   { id: "duration", label: "Time", width: 60, numeric: true, text: (t) => formatDuration(t.duration_ms), sortKey: (t) => t.duration_ms },
   { id: "format", label: "Format", width: 64, text: (t) => t.format.toUpperCase(), sortKey: (t) => t.format },
   { id: "bitrate", label: "Bitrate", width: 72, numeric: true, text: (t) => (t.bitrate_kbps ? `${t.bitrate_kbps} kbps` : ""), sortKey: (t) => t.bitrate_kbps },

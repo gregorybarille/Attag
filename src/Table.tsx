@@ -1,4 +1,5 @@
 import { For, Show, createMemo, createSignal, onSettled, useContext } from "solid-js";
+import { current, displayValue, parseValue } from "./lib/edits";
 import { AppContext } from "./state";
 import { COLUMNS, type Column } from "./lib/columns";
 import { visibleRange } from "./lib/virtual";
@@ -37,6 +38,13 @@ export function Table() {
   }
 
   function onKeyDown(e: KeyboardEvent) {
+    // Keys typed in the cell editor are its own.
+    if (e.target !== scroller) return;
+    if (e.key === "F2" || e.key === "Enter") {
+      e.preventDefault();
+      app.startEdit();
+      return;
+    }
     const page = Math.max(1, Math.floor((scroller.clientHeight - HEADER_H) / ROW_H) - 1);
     const delta = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page }[e.key];
     if (!delta) return;
@@ -88,13 +96,118 @@ export function Table() {
     </div>
   );
 
-  const Cell = (props: { column: Column; track: Track }) => (
+  /** Inline editor. Enter commits, Esc cancels, Tab commits and moves on; invalid text cannot be committed. */
+  const Editor = (props: { column: Column; track: Track }) => {
+    let input!: HTMLInputElement;
+    let closed = false;
+    // Text the editor opened with: leaving it unchanged edits nothing (no trimming or re-splitting).
+    let initial = "";
+    const field = () => props.column.field!;
+    // Starts from the cell's current value; the row's edits do not change while its editor is open.
+    const [draft, setDraft] = createSignal(() => displayValue(current(props.track, app.pending, field())));
+    const parsed = createMemo(() => parseValue(field(), draft()));
+    const error = () => {
+      const p = parsed();
+      return "error" in p ? p.error : null;
+    };
+    onSettled(() => {
+      initial = input.value;
+      input.focus();
+      input.select();
+    });
+    const commit = () => {
+      if (draft() === initial) {
+        closed = true;
+        return true;
+      }
+      const p = parsed();
+      if ("error" in p) return false;
+      closed = true;
+      app.edit([props.track.id], { [field()]: p.value });
+      return true;
+    };
+    const close = () => {
+      closed = true;
+      app.setEditing(null);
+      scroller.focus();
+    };
+    return (
+      <div class="relative z-10 h-full min-w-24">
+        <input
+          ref={input}
+          value={draft()}
+          aria-label={props.column.label}
+          aria-invalid={error() ? "true" : "false"}
+          class={["h-full w-full rounded-sm border bg-background px-1.5 outline-none", error() ? "border-destructive" : "border-primary"]}
+          onInput={(e) => setDraft(e.currentTarget.value)}
+          onClick={(e) => e.stopPropagation()}
+          onDblClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            // Shortcuts with Cmd/Ctrl (save, undo) still reach the window handler.
+            if (!(e.metaKey || e.ctrlKey)) e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              if (commit()) close();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              close();
+            } else if (e.key === "Tab") {
+              e.preventDefault();
+              if (!commit()) return;
+              const row = app.editNext(props.track.id, props.column.id, e.shiftKey);
+              if (row == null) scroller.focus();
+              else scrollToIndex(row);
+            }
+          }}
+          onBlur={() => {
+            // Clicking away keeps valid text and drops invalid text.
+            if (closed) return;
+            commit();
+            app.setEditing(null);
+          }}
+        />
+        <Show when={error()}>
+          <div role="alert" class="absolute top-full left-0 z-20 mt-1 w-max max-w-72 rounded-md border border-destructive/60 bg-popover px-2 py-1 text-xs whitespace-normal text-destructive shadow-lg">
+            {error()}
+          </div>
+        </Show>
+      </div>
+    );
+  };
+
+  const Cell = (props: { column: Column; track: Track }) => {
+    const edits = () => app.pending[props.track.id];
+    const edited = () => !!props.column.field && !!edits() && props.column.field in edits()!;
+    // An edited cell shows its pending value through the column's own formatter.
+    const text = () =>
+      edited() ? props.column.text({ ...props.track, [props.column.field!]: edits()![props.column.field!] } as Track) : props.column.text(props.track);
+    const isEditing = () => {
+      const e = app.editing();
+      return !!e && e.id === props.track.id && e.column === props.column.id;
+    };
+    const active = () => app.cursor() === props.track.id && app.activeColumn() === props.column.id;
+    return (
     <div
       role="gridcell"
-      class={["shrink-0 truncate px-2", { "text-right tabular-nums": props.column.numeric, "flex items-center justify-center": props.column.icon }]}
+      aria-readonly={props.column.field ? "false" : "true"}
+      class={[
+        "shrink-0 px-2",
+        isEditing() ? "h-full overflow-visible px-0.5 py-0.5" : "truncate",
+        {
+          "text-right tabular-nums": props.column.numeric && !isEditing(),
+          "flex items-center justify-center": props.column.icon,
+          "bg-warning/15 text-foreground": edited() && !isEditing(),
+          "outline outline-1 -outline-offset-1 outline-primary/70": active() && !isEditing(),
+        },
+      ]}
       style={{ width: `var(--w-${props.column.id})` }}
+      title={edited() ? "Unsaved edit" : undefined}
+      onClick={() => app.setActiveColumn(props.column.id)}
+      onDblClick={() => props.column.field && app.startEdit(props.track.id, props.column.id)}
     >
-      <Show when={props.column.icon} fallback={props.column.text(props.track)}>
+      <Show when={!isEditing()} fallback={<Editor column={props.column} track={props.track} />}>
+      <Show when={props.column.icon} fallback={text()}>
         <Show when={props.column.id === "cover"}>
           <Show when={props.track.has_cover}>
             <span role="img" aria-label="Has cover" title="Has embedded cover" class="text-success">
@@ -112,8 +225,10 @@ export function Table() {
           </span>
         </Show>
       </Show>
+      </Show>
     </div>
-  );
+    );
+  };
 
   return (
     <div
@@ -147,10 +262,17 @@ export function Table() {
                 role="row"
                 aria-rowindex={range().start + i + 2}
                 aria-selected={app.selection().ids.has(t().id) ? "true" : "false"}
+                title={app.rowErrors[t().id]?.message}
                 class={[
                   "absolute left-0 flex w-max min-w-full items-center border-b border-border/40",
-                  app.selection().ids.has(t().id) ? "bg-primary/20" : "hover:bg-accent",
-                  { "shadow-[inset_2px_0_0_var(--color-primary)]": app.cursor() === t().id },
+                  // The editing row sits above the rows after it, so the validation message is not covered.
+                  { "text-destructive": !!app.rowErrors[t().id], "z-10": app.editing()?.id === t().id },
+                  app.selection().ids.has(t().id) ? "bg-primary/20" : app.rowErrors[t().id] ? "bg-destructive/10" : "hover:bg-accent",
+                  app.cursor() === t().id
+                    ? "shadow-[inset_2px_0_0_var(--color-primary)]"
+                    : app.rowErrors[t().id]
+                      ? "shadow-[inset_3px_0_0_var(--color-destructive)]"
+                      : { "shadow-[inset_3px_0_0_var(--color-warning)]": !!app.pending[t().id] },
                 ]}
                 style={{ height: `${ROW_H}px`, transform: `translateY(${(range().start + i) * ROW_H}px)` }}
                 onClick={(e) => app.click(range().start + i, { toggle: e.metaKey || e.ctrlKey, range: e.shiftKey })}

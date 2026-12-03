@@ -1,17 +1,22 @@
-import { For, Show, createSignal, onSettled, useContext } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, flush, onSettled, useContext } from "solid-js";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import { AppContext, createAppState } from "./state";
 import { COLUMNS } from "./lib/columns";
+import { FIELD_LABELS, current, displayValue, parseValue, sameValue, type Field, type Value } from "./lib/edits";
 import { Icon } from "./icons";
 import { Table } from "./Table";
 
-const base =
-  "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-md px-3 font-medium whitespace-nowrap outline-none " +
+const core =
+  "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap outline-none " +
   "focus-visible:ring-2 focus-visible:ring-primary/60 disabled:pointer-events-none disabled:opacity-40";
+const base = `${core} px-3`;
 const btn = {
   primary: `${base} bg-primary text-primary-foreground hover:bg-primary/90`,
   outline: `${base} border bg-background hover:bg-accent`,
   ghost: `${base} hover:bg-accent`,
+  icon: `${core} w-8 hover:bg-accent aria-pressed:bg-accent aria-pressed:text-primary`,
 };
 const isMac = navigator.userAgent.includes("Mac");
 const mod = isMac ? "⌘" : "Ctrl+";
@@ -19,6 +24,7 @@ const mod = isMac ? "⌘" : "Ctrl+";
 export function App() {
   const app = createAppState();
   const [dragging, setDragging] = createSignal(false);
+  const selectionHasEdits = createMemo(() => app.selectedInView().some((id) => app.pending[id]));
   let filterInput!: HTMLInputElement;
   let filterTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -37,6 +43,17 @@ export function App() {
       } else if (cmd && key === "a" && !inField) {
         e.preventDefault();
         app.selectAll();
+      } else if (cmd && key === "s") {
+        e.preventDefault();
+        // Commit an open cell editor first (its blur commits), then let the edit land.
+        (document.activeElement as HTMLElement | null)?.blur();
+        flush();
+        void app.save(false);
+      } else if (cmd && key === "z" && !inField) {
+        // In a text field, Cmd+Z stays the field's own text undo.
+        e.preventDefault();
+        if (e.shiftKey) app.redo();
+        else app.undo();
       } else if (e.key === "Escape") {
         app.setPanel(null);
       }
@@ -56,9 +73,26 @@ export function App() {
       })
       .then((u) => (disposed ? u() : (unlisten = u)));
 
+    // Closing with unsaved edits asks first. Tauri closes the window unless the handler prevents it.
+    let unlistenClose: (() => void) | undefined;
+    void getCurrentWindow()
+      .onCloseRequested(async (e) => {
+        if (!app.unsaved()) return;
+        const n = app.unsaved();
+        const ok = await confirm(`There ${n === 1 ? "is 1 unsaved edit" : `are ${n} unsaved edits`}. Quit anyway? The edits are lost.`, {
+          title: "Unsaved edits",
+          kind: "warning",
+          okLabel: "Quit",
+          cancelLabel: "Cancel",
+        }).catch(() => false);
+        if (!ok) e.preventDefault();
+      })
+      .then((u) => (disposed ? u() : (unlistenClose = u)));
+
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenClose?.();
       window.removeEventListener("keydown", onKey);
       clearTimeout(filterTimer);
     };
@@ -70,11 +104,11 @@ export function App() {
         <header class="flex items-center justify-between gap-2 border-b px-5 py-3">
           <h1 class="text-base font-semibold">Library</h1>
           <div class="flex items-center gap-2">
-            <button class={btn.ghost} disabled={app.selectedInView().length === 0} onClick={() => void app.removeSelected()} title="Remove the selected rows from the list. Files are not deleted.">
+            <button class={btn.ghost} disabled={app.selectedInView().length === 0 || app.isWriting()} onClick={() => void app.removeSelected()} title="Remove the selected rows from the list. Files are not deleted.">
               <Icon name="listMinus" />
               Remove from list
             </button>
-            <button class={btn.ghost} disabled={app.tracks().length === 0 || app.progress() !== null} onClick={() => void app.clearList()} title="Empty the list. Files are not deleted.">
+            <button class={btn.ghost} disabled={app.tracks().length === 0 || app.isBusy()} onClick={() => void app.clearList()} title="Empty the list. Files are not deleted.">
               <Icon name="listX" />
               Clear list
             </button>
@@ -85,6 +119,13 @@ export function App() {
             <button class={btn.primary} onClick={() => void app.openFiles()} title={`Open files (${mod}O)`}>
               <Icon name="filePlus" />
               Open files
+            </button>
+            <span class="mx-1 h-5 w-px bg-border" />
+            <button class={btn.icon} aria-label="History" title="History of saved changes" aria-pressed={app.panel() === "history" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "history" ? null : "history"))}>
+              <Icon name="history" />
+            </button>
+            <button class={btn.icon} aria-label="Settings" title="Settings" aria-pressed={app.panel() === "settings" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "settings" ? null : "settings"))}>
+              <Icon name="settings" />
             </button>
           </div>
         </header>
@@ -106,6 +147,26 @@ export function App() {
             />
           </label>
           <ColumnMenu />
+          <span class="mx-1 h-5 w-px bg-border" />
+          <button class={btn.icon} aria-label="Undo edit" title={`Undo edit (${mod}Z)`} disabled={app.history().undo.length === 0 || app.isWriting()} onClick={() => app.undo()}>
+            <Icon name="undo" />
+          </button>
+          <button class={btn.icon} aria-label="Redo edit" title={`Redo edit (${mod}⇧Z)`} disabled={app.history().redo.length === 0 || app.isWriting()} onClick={() => app.redo()}>
+            <Icon name="redo" />
+          </button>
+          <button class={btn.ghost} disabled={!selectionHasEdits() || app.isWriting()} onClick={() => app.revertSelected()} title="Discard the unsaved edits of the selected rows">
+            Revert
+          </button>
+          <button class={btn.outline} disabled={!selectionHasEdits() || app.isBusy()} onClick={() => void app.save(true)} title="Save the edits of the selected rows">
+            Save selected
+          </button>
+          <button class={btn.primary} disabled={app.unsaved() === 0 || app.isBusy()} onClick={() => void app.save(false)} title={`Save all edits (${mod}S)`}>
+            <Icon name="save" />
+            Save
+            <Show when={app.unsaved() > 0}>
+              <span class="rounded-full bg-primary-foreground/20 px-1.5 text-[11px] leading-4 tabular-nums">{app.unsaved()}</span>
+            </Show>
+          </button>
         </div>
 
         <div class="flex min-h-0 flex-1">
@@ -123,6 +184,15 @@ export function App() {
           <Show when={app.panel() === "errors"}>
             <ErrorPanel />
           </Show>
+          <Show when={app.panel() === "history"}>
+            <HistoryPanel />
+          </Show>
+          <Show when={app.panel() === "settings"}>
+            <SettingsPanel />
+          </Show>
+          <Show when={!app.panel() && app.selectedInView().length >= 2}>
+            <BatchPanel />
+          </Show>
         </div>
 
         <footer class="flex h-8 items-center gap-4 border-t bg-card px-5 text-xs text-muted-foreground">
@@ -137,16 +207,35 @@ export function App() {
           <span>
             <span class="text-foreground">{app.selectedInView().length}</span> selected
           </span>
+          <Show when={app.unsaved() > 0}>
+            <span class="text-warning">
+              <span class="font-medium">{app.unsaved()}</span> unsaved
+            </span>
+          </Show>
+          <Show when={app.failedRows() > 0}>
+            <span class="flex items-center gap-1 text-destructive" title="Rows that failed to save. Hover a row to see why.">
+              <Icon name="alert" class="size-3.5" />
+              {app.failedRows()} failed
+            </span>
+          </Show>
+          <Show when={app.changedOnDisk().length > 0}>
+            <button class="flex items-center gap-1 rounded px-1.5 text-foreground hover:bg-accent" disabled={app.isBusy()} onClick={() => void app.reloadChanged()} title="Read the files that changed on disk again. Their unsaved edits are kept.">
+              <Icon name="refresh" class="size-3.5" />
+              Reload {app.changedOnDisk().length} changed
+            </button>
+          </Show>
           <Show when={app.progress()}>
             {(p) => (
               <span class="flex items-center gap-2">
-                {p().total || !p().found ? `Importing ${p().done} / ${p().total}` : `Scanning… ${p().found} files found`}
+                {p().total || !p().found ? `${p().label} ${p().done} / ${p().total}` : `Scanning… ${p().found} files found`}
                 <span class="h-1 w-32 overflow-hidden rounded-full bg-muted">
                   <span class="block h-full bg-primary" style={{ width: `${p().total ? (100 * p().done) / p().total : 0}%` }} />
                 </span>
-                <button class="rounded px-1.5 text-foreground hover:bg-accent" onClick={() => void app.cancelImport()}>
-                  Cancel
-                </button>
+                <Show when={p().label !== "Undoing"}>
+                  <button class="rounded px-1.5 text-foreground hover:bg-accent" onClick={() => void app.cancelTask()}>
+                    Cancel
+                  </button>
+                </Show>
               </span>
             )}
           </Show>
@@ -238,5 +327,163 @@ function ErrorPanel() {
         </For>
       </ul>
     </aside>
+  );
+}
+
+function PanelShell(props: { title: string; onClose?: () => void; children: unknown }) {
+  return (
+    <aside class="flex w-96 min-h-0 flex-col border-l bg-card">
+      <div class="flex items-center justify-between border-b px-5 py-3">
+        <h2 class="text-base font-semibold">{props.title}</h2>
+        <Show when={props.onClose}>
+          <button class="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Close panel" title="Close (Esc)" onClick={() => props.onClose?.()}>
+            <Icon name="x" />
+          </button>
+        </Show>
+      </div>
+      {props.children as never}
+    </aside>
+  );
+}
+
+const BATCH_FIELDS: Field[] = ["title", "artists", "album", "album_artist", "date", "genres", "track_no", "track_total", "disc_no", "disc_total"];
+
+/** Edits every selected row at once. Only fields the user changes are applied, as one undo step. */
+function BatchPanel() {
+  const app = useContext(AppContext);
+  const rows = createMemo(() => app.selectedInView().flatMap((id) => app.byId().get(id) ?? []));
+  const [drafts, setDrafts] = createSignal<Partial<Record<Field, string>>>({});
+  // A new selection starts from its own values. The key ignores view updates with the same rows.
+  const key = createMemo(() => app.selectedInView().join(","));
+  createEffect(
+    () => key(),
+    () => void setDrafts({}),
+  );
+  /** The shared value of a field, or null when the rows differ. */
+  const shared = (f: Field): string | null => {
+    const rs = rows();
+    if (!rs.length) return "";
+    const first: Value = current(rs[0], app.pending, f);
+    return rs.every((t) => sameValue(current(t, app.pending, f), first)) ? displayValue(first) : null;
+  };
+  const errors = createMemo(() => {
+    const out: Partial<Record<Field, string>> = {};
+    for (const [f, text] of Object.entries(drafts())) {
+      const p = parseValue(f as Field, text!);
+      if ("error" in p) out[f as Field] = p.error;
+    }
+    return out;
+  });
+  const changed = () => Object.keys(drafts()).length;
+  const canApply = () => changed() > 0 && Object.keys(errors()).length === 0 && !app.isWriting();
+  const apply = (e?: Event) => {
+    e?.preventDefault();
+    if (!canApply()) return;
+    const values: Partial<Record<Field, Value>> = {};
+    for (const [f, text] of Object.entries(drafts())) {
+      const p = parseValue(f as Field, text!);
+      if (!("error" in p)) values[f as Field] = p.value;
+    }
+    app.edit(app.selectedInView(), values);
+    setDrafts({});
+  };
+  return (
+    <PanelShell title={`Edit ${rows().length} files`}>
+      <form class="flex min-h-0 flex-1 flex-col" onSubmit={apply} novalidate>
+        <div class="min-h-0 flex-1 space-y-3 overflow-auto px-5 py-4">
+          <p class="text-xs text-muted-foreground">Only the fields you change are applied, to every selected file. Lists are separated by “;”.</p>
+          <For each={BATCH_FIELDS}>
+            {(f) => (
+              <label class="block">
+                <span class="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+                  {FIELD_LABELS[f]}
+                  <Show when={f in drafts()}>
+                    <span class="size-1.5 rounded-full bg-warning" title="Changed" />
+                  </Show>
+                </span>
+                <input
+                  value={drafts()[f] ?? shared(f) ?? ""}
+                  placeholder={shared(f) === null ? "(multiple values)" : ""}
+                  inputmode={f.endsWith("_no") || f.endsWith("_total") ? "numeric" : undefined}
+                  aria-invalid={errors()[f] ? "true" : "false"}
+                  disabled={app.isWriting()}
+                  class={[
+                    "h-8 w-full rounded-md border bg-background px-2.5 outline-none placeholder:text-muted-foreground placeholder:italic focus:ring-2",
+                    errors()[f] ? "border-destructive focus:ring-destructive/30" : "focus:border-primary/70 focus:ring-primary/30",
+                  ]}
+                  onInput={(e) => {
+                    const v = e.currentTarget.value;
+                    setDrafts((d) => ({ ...d, [f]: v }));
+                  }}
+                />
+                <Show when={errors()[f]}>
+                  <span role="alert" class="mt-1 block text-xs text-destructive">{errors()[f]}</span>
+                </Show>
+              </label>
+            )}
+          </For>
+        </div>
+        <div class="flex items-center justify-end gap-2 border-t px-5 py-3">
+          <button type="button" class={btn.ghost} disabled={changed() === 0} onClick={() => setDrafts({})}>
+            Reset
+          </button>
+          <button type="submit" class={btn.primary} disabled={!canApply()}>
+            Apply to {rows().length} files
+          </button>
+        </div>
+      </form>
+    </PanelShell>
+  );
+}
+
+function HistoryPanel() {
+  const app = useContext(AppContext);
+  onSettled(() => void app.refreshHistory());
+  return (
+    <PanelShell title="History" onClose={() => app.setPanel(null)}>
+      <p class="border-b px-5 py-2 text-xs text-muted-foreground">
+        Saved changes in this session, newest first. Only the newest can be undone. Files changed since are skipped.
+      </p>
+      <Show when={app.operations().length > 0} fallback={<p class="px-5 py-10 text-center text-muted-foreground">Nothing saved yet.</p>}>
+        <ul class="min-h-0 flex-1 overflow-auto">
+          <For each={app.operations()}>
+            {(op, i) => (
+              <li class="flex items-center gap-3 border-b px-5 py-2.5">
+                <div class="min-w-0 flex-1">
+                  <div class="truncate">{op.label}</div>
+                  <div class="text-xs text-muted-foreground">{new Date(op.time_ms).toLocaleTimeString()}</div>
+                </div>
+                <Show when={i() === 0}>
+                  <button class={btn.outline} disabled={app.isBusy()} onClick={() => void app.undoOperation(op.id)}>
+                    <Icon name="undo" />
+                    Undo
+                  </button>
+                </Show>
+              </li>
+            )}
+          </For>
+        </ul>
+      </Show>
+    </PanelShell>
+  );
+}
+
+function SettingsPanel() {
+  const app = useContext(AppContext);
+  return (
+    <PanelShell title="Settings" onClose={() => app.setPanel(null)}>
+      <div class="px-5 py-4">
+        <label class="flex cursor-pointer items-start gap-3">
+          <input type="checkbox" class="mt-0.5 accent-primary" checked={app.safeMode()} onChange={(e) => app.setSafeMode(e.currentTarget.checked)} />
+          <span>
+            <span class="block font-medium">Safe mode</span>
+            <span class="mt-0.5 block text-xs text-muted-foreground">
+              Write each file to a temporary copy in the same folder, then replace the original. Slower; protects a file if the
+              app stops mid-write. Resets when the app restarts.
+            </span>
+          </span>
+        </label>
+      </div>
+    </PanelShell>
   );
 }

@@ -1,23 +1,27 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoot, flush } from "solid-js";
-import type { ImportEvent, Track } from "./types";
+import type { ImportEvent, TaskEvent, Track } from "./types";
 
 // Mocked IPC: the test drives the channel and the command's reply by hand.
-let channel: ((e: ImportEvent) => void) | null = null;
+let channel: ((e: ImportEvent | TaskEvent) => void) | null = null;
 let reply: { resolve: (v: unknown) => void; reject: (e: unknown) => void } | null = null;
 const calls: { cmd: string; args?: unknown }[] = [];
 vi.mock("@tauri-apps/api/core", () => ({
   Channel: class {
-    constructor(cb: (e: ImportEvent) => void) {
+    constructor(cb: (e: ImportEvent | TaskEvent) => void) {
       channel = cb;
     }
   },
   invoke: (cmd: string, args?: unknown) => {
     calls.push({ cmd, args });
-    return cmd === "import_paths" ? new Promise((resolve, reject) => (reply = { resolve, reject })) : Promise.resolve();
+    if (cmd === "import_paths" || cmd === "save_tags" || cmd === "undo_operation") {
+      return new Promise((resolve, reject) => (reply = { resolve, reject }));
+    }
+    return Promise.resolve(cmd === "history_list" ? [] : undefined);
   },
 }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: async () => null }));
+let confirmAnswer = false;
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: async () => null, confirm: async () => confirmAnswer }));
 globalThis.requestAnimationFrame = ((f: FrameRequestCallback) => setTimeout(() => f(0), 0)) as typeof requestAnimationFrame;
 globalThis.cancelAnimationFrame = ((id: number) => clearTimeout(id)) as typeof cancelAnimationFrame;
 
@@ -107,9 +111,187 @@ describe("import lifecycle", () => {
     expect(app.errors()).toHaveLength(1);
   });
 
+  it("cancel also drops imports queued behind the running one", async () => {
+    const app = setup();
+    const first = app.importPaths(["/a"]);
+    const [firstChannel, firstReply] = [channel!, reply!];
+    void app.importPaths(["/b"]);
+    void app.cancelTask();
+    const cancelled = { imported: 0, failed: 0, cancelled: true };
+    firstChannel({ kind: "finished", summary: cancelled });
+    firstReply.resolve(cancelled);
+    await first;
+    await tick();
+    expect(calls.filter((c) => c.cmd === "import_paths")).toHaveLength(1);
+    expect(app.message()).toContain("cancelled");
+  });
+
+  it("the import ends even if the finished event never arrives after the reply", async () => {
+    vi.useFakeTimers();
+    try {
+      const app = setup();
+      const done = app.importPaths(["/m"]);
+      channel!({ kind: "started", total: 1 });
+      reply!.resolve({ imported: 1, failed: 0, cancelled: false });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await done;
+      flush();
+      expect(app.progress()).toBeNull();
+      expect(app.message()).toContain("Imported: 1 files");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("starting the app forgets any session Rust still holds (webview reload)", async () => {
     setup();
     await tick();
     expect(calls.map((c) => c.cmd)).toContain("clear_tracks");
+  });
+});
+
+async function withRows(n: number) {
+  const app = setup();
+  const done = app.importPaths(["/m"]);
+  const rows = Array.from({ length: n }, (_, i) => track(i + 1));
+  channel!({ kind: "batch", tracks: rows, errors: [], done: n });
+  channel!({ kind: "finished", summary: { imported: n, failed: 0, cancelled: false } });
+  reply!.resolve({ imported: n, failed: 0, cancelled: false });
+  await done;
+  await tick();
+  calls.length = 0;
+  return app;
+}
+
+describe("editing", () => {
+  it("a cell edit is pending until saved, and undo and redo move it", async () => {
+    const app = await withRows(2);
+    app.edit([1], { title: "New" });
+    flush();
+    expect(app.pending[1]).toEqual({ title: "New" });
+    expect(app.unsaved()).toBe(1);
+    app.undo();
+    flush();
+    expect(app.pending[1]).toBeUndefined();
+    app.redo();
+    flush();
+    expect(app.pending[1]).toEqual({ title: "New" });
+  });
+
+  it("a batch edit over several rows and fields is one undo step", async () => {
+    const app = await withRows(3);
+    app.edit([1, 2, 3], { album: "A", genres: ["G"] });
+    flush();
+    expect(app.unsaved()).toBe(6);
+    app.undo();
+    flush();
+    expect(app.unsaved()).toBe(0);
+  });
+
+  it("save sends only pending fields, clears saved rows and keeps failed ones marked", async () => {
+    const app = await withRows(2);
+    app.edit([1, 2], { title: "T" });
+    flush();
+    const saving = app.save(false);
+    const sent = calls.find((c) => c.cmd === "save_tags")!.args as { items: unknown[]; safe: boolean };
+    expect(sent.items).toEqual([
+      { id: 1, edits: [{ field: "title", value: "T" }] },
+      { id: 2, edits: [{ field: "title", value: "T" }] },
+    ]);
+    expect(sent.safe).toBe(false);
+    const ok = { ...track(1), title: "T" };
+    channel!({ kind: "started", total: 2 });
+    channel!({
+      kind: "batch",
+      results: [
+        { id: 1, track: ok, error: null },
+        { id: 2, track: null, error: { kind: "ChangedOnDisk", message: "changed" } },
+      ],
+      done: 2,
+    });
+    channel!({ kind: "finished", summary: { succeeded: 1, failed: 1, cancelled: false } });
+    reply!.resolve({ succeeded: 1, failed: 1, cancelled: false });
+    await saving;
+    await tick();
+    expect(app.tracks().find((t) => t.id === 1)!.title).toBe("T");
+    expect(app.pending[1]).toBeUndefined();
+    expect(app.pending[2]).toEqual({ title: "T" });
+    expect(app.rowErrors[2].kind).toBe("ChangedOnDisk");
+    expect(app.changedOnDisk()).toEqual([2]);
+    expect(app.message()).toContain("Saved: 1 file, 1 failed");
+    // The saved row's edit is gone from history: undo only reverts row 2.
+    app.undo();
+    flush();
+    expect(app.pending[2]).toBeUndefined();
+    expect(app.tracks().find((t) => t.id === 1)!.title).toBe("T");
+  });
+
+  it("clearing the list with unsaved edits asks first", async () => {
+    const app = await withRows(1);
+    app.edit([1], { title: "x" });
+    flush();
+    confirmAnswer = false;
+    await app.clearList();
+    await tick();
+    expect(app.tracks()).toHaveLength(1);
+    expect(calls.map((c) => c.cmd)).not.toContain("clear_tracks");
+    confirmAnswer = true;
+    await app.clearList();
+    await tick();
+    expect(app.tracks()).toHaveLength(0);
+    expect(app.unsaved()).toBe(0);
+  });
+
+  it("Tab moves to the next editable column and wraps to the next row", async () => {
+    const app = await withRows(2);
+    // Default columns: cover, tags, track, title, artist, album; the editable ones are track..album.
+    app.startEdit(1, "album");
+    flush();
+    expect(app.editNext(1, "album", false)).toBe(1);
+    flush();
+    expect(app.editing()).toEqual({ id: 2, column: "track" });
+    expect(app.editNext(2, "track", true)).toBe(0);
+    flush();
+    expect(app.editing()).toEqual({ id: 1, column: "album" });
+  });
+});
+
+describe("while a save runs", () => {
+  it("pending edits and the list cannot change", async () => {
+    const app = await withRows(2);
+    app.edit([1], { title: "A" });
+    flush();
+    app.edit([1], { title: "B" });
+    flush();
+    app.undo(); // pending is A, redo holds B
+    app.selectAll();
+    flush();
+    const saving = app.save(false);
+    app.redo();
+    app.revertSelected();
+    app.edit([2], { title: "C" });
+    await app.removeSelected();
+    flush();
+    expect(app.pending[1]).toEqual({ title: "A" });
+    expect(app.pending[2]).toBeUndefined();
+    expect(calls.map((c) => c.cmd)).not.toContain("remove_tracks");
+    channel!({ kind: "finished", summary: { succeeded: 0, failed: 0, cancelled: true } });
+    reply!.resolve({ succeeded: 0, failed: 0, cancelled: true });
+    await saving;
+  });
+});
+
+describe("while an import runs", () => {
+  it("pending edits still work", async () => {
+    const app = await withRows(1);
+    void app.importPaths(["/more"]);
+    app.edit([1], { title: "During import" });
+    flush();
+    expect(app.pending[1]).toEqual({ title: "During import" });
+    app.undo();
+    flush();
+    expect(app.pending[1]).toBeUndefined();
+    channel!({ kind: "finished", summary: { imported: 0, failed: 0, cancelled: false } });
+    reply!.resolve({ imported: 0, failed: 0, cancelled: false });
   });
 });

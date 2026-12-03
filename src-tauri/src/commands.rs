@@ -1,6 +1,11 @@
 use crate::error::AppError;
 use crate::import;
-use crate::model::{ImportEvent, ImportSummary, TrackId};
+use crate::log::WriteLog;
+use crate::model::{
+    FileResult, ImportEvent, ImportSummary, OperationInfo, SaveItem, TaskEvent, TaskSummary,
+    TrackId,
+};
+use crate::save;
 use crate::session::{Session, lock};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +17,13 @@ use tauri::ipc::Channel;
 pub struct AppState {
     session: Arc<Mutex<Session>>,
     cancel: Arc<AtomicBool>,
-    importing: Arc<AtomicBool>,
+    /// Set while an import, save or undo runs; only one runs at a time.
+    busy: Arc<AtomicBool>,
+    /// Opened at startup in the app's log folder (`writes.log`).
+    pub log: Arc<WriteLog>,
 }
 
-/// Clears the "import running" flag however the import ends.
+/// Clears the busy flag however the task ends.
 struct Running(Arc<AtomicBool>);
 impl Drop for Running {
     fn drop(&mut self) {
@@ -29,23 +37,79 @@ pub async fn import_paths(
     on_event: Channel<ImportEvent>,
     state: State<'_, AppState>,
 ) -> Result<ImportSummary, AppError> {
-    if state.importing.swap(true, Ordering::SeqCst) {
+    // A send only fails if the window is gone; the task then just finishes quietly.
+    background(&state, move |session, cancel| {
+        import::run(session, &paths, cancel, |e| drop(on_event.send(e)))
+    })
+    .await
+}
+
+/// Runs a long task on a blocking thread, one at a time.
+async fn background<T: Send + 'static>(
+    state: &AppState,
+    task: impl FnOnce(&Mutex<Session>, &AtomicBool) -> T + Send + 'static,
+) -> Result<T, AppError> {
+    if state.busy.swap(true, Ordering::SeqCst) {
         return Err(AppError::Busy);
     }
-    let running = Running(state.importing.clone());
+    let running = Running(state.busy.clone());
     state.cancel.store(false, Ordering::SeqCst);
     let (session, cancel) = (state.session.clone(), state.cancel.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let _running = running;
-        // A send only fails if the window is gone; the import then just finishes quietly.
-        import::run(&session, &paths, &cancel, |e| drop(on_event.send(e)))
+        task(&session, &cancel)
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))
 }
 
 #[tauri::command]
-pub fn cancel_import(state: State<'_, AppState>) {
+pub async fn save_tags(
+    items: Vec<SaveItem>,
+    safe: bool,
+    on_event: Channel<TaskEvent>,
+    state: State<'_, AppState>,
+) -> Result<TaskSummary, AppError> {
+    let log = state.log.clone();
+    background(&state, move |session, cancel| {
+        save::save(session, &items, safe, cancel, &log, |e| {
+            drop(on_event.send(e))
+        })
+    })
+    .await
+}
+
+/// Undoes the operation `id`, which must be the newest one (`Stale` otherwise).
+#[tauri::command]
+pub async fn undo_operation(
+    id: u64,
+    safe: bool,
+    on_event: Channel<TaskEvent>,
+    state: State<'_, AppState>,
+) -> Result<TaskSummary, AppError> {
+    let log = state.log.clone();
+    background(&state, move |session, _| {
+        save::undo(session, id, safe, &log, |e| drop(on_event.send(e)))
+    })
+    .await?
+    .ok_or(AppError::Stale)
+}
+
+#[tauri::command]
+pub fn history_list(state: State<'_, AppState>) -> Vec<OperationInfo> {
+    lock(&state.session).history()
+}
+
+#[tauri::command]
+pub async fn reload_tracks(
+    ids: Vec<TrackId>,
+    state: State<'_, AppState>,
+) -> Result<Vec<FileResult>, AppError> {
+    background(&state, move |session, _| save::reload(session, &ids)).await
+}
+
+#[tauri::command]
+pub fn cancel_task(state: State<'_, AppState>) {
     state.cancel.store(true, Ordering::SeqCst);
 }
 

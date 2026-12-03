@@ -48,6 +48,14 @@ fn texts(tag: Option<&Tag>, key: ItemKey) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// Modified time in milliseconds since the Unix epoch, 0 if unknown.
+pub fn modified_ms(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Reads one file's primary tag and audio properties. `id` is left at 0 for the caller.
 /// Errors are human-readable reasons for the import error list.
 pub fn read_track(path: &Path) -> Result<Track, String> {
@@ -60,11 +68,7 @@ pub fn read_track(path: &Path) -> Result<Track, String> {
     let primary = file.primary_tag_type();
     let tag = file.tag(primary);
     let props = file.properties();
-    let modified_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_millis() as u64);
+    let modified_ms = modified_ms(&meta);
 
     Ok(Track {
         id: 0,

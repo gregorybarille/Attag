@@ -1,8 +1,15 @@
-import { createContext, createMemo, createSignal } from "solid-js";
+import { createContext, createMemo, createSignal, createStore } from "solid-js";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
-import type { AppError, ImportError, ImportEvent, ImportSummary, Track, TrackId } from "./types";
+import { confirm, open } from "@tauri-apps/plugin-dialog";
+import type {
+  AppError, FieldEdit, FileError, FileResult, ImportError, ImportEvent, ImportSummary, OperationInfo, SaveItem,
+  TaskEvent, TaskSummary, Track, TrackId,
+} from "./types";
 import { COLUMN_BY_ID, DEFAULT_VISIBLE, type Column, type ColumnId } from "./lib/columns";
+import {
+  applyChanges, countEdits, forgetRows, makeChanges, record, redoStep, revertChanges, undoStep,
+  type Change, type Field, type History, type Pending, type Value,
+} from "./lib/edits";
 import { filterRows } from "./lib/filter";
 import { clickSelect, type Selection } from "./lib/selection";
 import { sortRows, type SortState } from "./lib/sort";
@@ -14,26 +21,65 @@ export function errorMessage(e: unknown): string {
   return String(e);
 }
 
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * Runs a command that streams events and ends with `finished { summary }`.
+ * The reply can overtake large channel messages (Tauri fetches payloads over
+ * 8 KB in a second round trip), so the task ends on `finished`, which comes
+ * after every batch. If a message is lost, `finished` never comes: fall back
+ * to the reply after 3 s.
+ */
+async function streamed<E extends { kind: string }, S>(
+  cmd: string,
+  args: Record<string, unknown>,
+  onEvent: (e: E) => void,
+): Promise<S> {
+  let finish!: (s: S) => void;
+  const finished = new Promise<S>((resolve) => (finish = resolve));
+  const channel = new Channel<E>((e) => (e.kind === "finished" ? finish((e as unknown as { summary: S }).summary) : onEvent(e)));
+  const reply = await invoke<S>(cmd, { ...args, onEvent: channel });
+  return Promise.race([finished, new Promise<S>((r) => setTimeout(() => r(reply), 3000))]);
+}
+
+export type Panel = "errors" | "history" | "settings";
+
 export function createAppState() {
   const [tracks, setTracks] = createSignal<Track[]>([]);
   const [errors, setErrors] = createSignal<ImportError[]>([]);
   // `found` counts files seen while folders are still being walked.
-  const [progress, setProgress] = createSignal<{ done: number; total: number; found?: number } | null>(null);
+  const [progress, setProgress] = createSignal<{ label: string; done: number; total: number; found?: number } | null>(null);
   const [message, setMessage] = createSignal("");
   const [query, setQuery] = createSignal("");
   const [sort, setSort] = createSignal<SortState | null>(null);
   const [columnIds, setColumnIds] = createSignal<ColumnId[]>(DEFAULT_VISIBLE);
   const [selection, setSelection] = createSignal<Selection>({ ids: new Set(), anchor: null });
   const [cursor, setCursor] = createSignal<TrackId | null>(null);
-  const [panel, setPanel] = createSignal<"errors" | null>(null);
+  const [activeColumn, setActiveColumn] = createSignal<ColumnId | null>(null);
+  const [panel, setPanel] = createSignal<Panel | null>(null);
+
+  // Pending edits live in a store keyed by row, so one cell edit updates one cell.
+  const [pending, setPending] = createStore<Pending>({});
+  const [history, setHistory] = createSignal<History>({ undo: [], redo: [] });
+  const [rowErrors, setRowErrors] = createStore<Record<TrackId, FileError>>({});
+  const [editing, setEditing] = createSignal<{ id: TrackId; column: ColumnId } | null>(null);
+  const [safeMode, setSafeMode] = createSignal(false);
+  const [operations, setOperations] = createSignal<OperationInfo[]>([]);
 
   const columns = createMemo<Column[]>(() => columnIds().map((id) => COLUMN_BY_ID[id]));
+  // Sort and filter use the values on disk, so editing a cell never moves rows.
   const view = createMemo(() => sortRows(filterRows(tracks(), query(), columns()), sort()));
   // Actions apply to what the user can see: selected rows hidden by the filter are left alone.
   const selectedInView = createMemo(() => {
     const ids = selection().ids;
     return ids.size ? view().filter((t) => ids.has(t.id)).map((t) => t.id) : [];
   });
+  const byId = createMemo(() => new Map(tracks().map((t) => [t.id, t])));
+  const unsaved = createMemo(() => countEdits(pending));
+  const changedOnDisk = createMemo(() =>
+    Object.entries(rowErrors).filter(([, e]) => e.kind === "ChangedOnDisk").map(([id]) => Number(id)),
+  );
+  const failedRows = createMemo(() => Object.keys(rowErrors).length);
 
   // Batches can arrive faster than frames; append at most once per frame.
   let pendingTracks: Track[] = [];
@@ -54,47 +100,40 @@ export function createAppState() {
   }
 
   // The frontend starts empty, so Rust must too (a webview reload keeps the Rust session).
-  void invoke("clear_tracks");
+  invoke("clear_tracks").catch((e) => setMessage(errorMessage(e)));
 
-  let importing = false;
+  // One long task at a time (Rust enforces it too). Drops during a task are queued.
+  let busy = false;
+  // Save or undo running: they replace rows and clear pending edits as results arrive,
+  // so editing waits. An import only adds rows, so editing goes on during it.
+  let writing = false;
   let queued: string[] = [];
-  async function importPaths(paths: string[]) {
-    if (!paths.length) return;
-    if (importing) {
-      queued.push(...paths);
-      setMessage("Queued: these files are added when the current import ends.");
-      return;
-    }
-    importing = true;
+  async function runTask<E extends ImportEvent | TaskEvent, S>(
+    label: string,
+    cmd: string,
+    args: Record<string, unknown>,
+    onBatch: (e: Extract<E, { kind: "batch" }>) => void,
+    describe: (s: S, secs: string) => string,
+  ): Promise<S | null> {
+    busy = true;
     setMessage("");
-    setProgress({ done: 0, total: 0 });
+    setProgress({ label, done: 0, total: 0 });
     const started = performance.now();
-    // Late channel messages still add rows, but progress belongs to this import only while it runs.
+    // Late channel messages still apply, but progress belongs to this task only while it runs.
     let active = true;
-    let finish!: (s: ImportSummary) => void;
-    const finished = new Promise<ImportSummary>((resolve) => (finish = resolve));
-    const channel = new Channel<ImportEvent>((e) => {
-      if (e.kind === "finished") return finish(e.summary);
-      if (e.kind === "scanning") {
-        if (active) setProgress({ done: 0, total: 0, found: e.found });
-        return;
-      }
-      if (e.kind === "started") {
-        if (active) setProgress({ done: 0, total: e.total });
-        return;
-      }
-      pendingTracks.push(...e.tracks);
-      pendingErrors.push(...e.errors);
-      if (active) setProgress((p) => ({ done: e.done, total: p?.total ?? e.done }));
-      if (!frame) frame = requestAnimationFrame(flushPending);
-    });
+    let summary: S | null = null;
     try {
-      await invoke<ImportSummary>("import_paths", { paths, onEvent: channel });
-      // The reply can overtake large batches; channel order is kept, and `finished` is sent last.
-      const s = await finished;
-      const failed = s.failed ? `, ${s.failed} failed` : "";
-      const secs = ((performance.now() - started) / 1000).toFixed(2);
-      setMessage(`${s.cancelled ? "Import cancelled" : "Imported"}: ${s.imported} files${failed} in ${secs} s.`);
+      summary = await streamed<E, S>(cmd, args, (e) => {
+        if (e.kind === "scanning") {
+          if (active) setProgress({ label, done: 0, total: 0, found: e.found });
+        } else if (e.kind === "started") {
+          if (active) setProgress({ label, done: 0, total: e.total });
+        } else if (e.kind === "batch") {
+          if (active) setProgress((p) => ({ label, done: e.done, total: p?.total ?? e.done }));
+          onBatch(e as Extract<E, { kind: "batch" }>);
+        }
+      });
+      setMessage(describe(summary, ((performance.now() - started) / 1000).toFixed(2)));
     } catch (e) {
       setMessage(errorMessage(e));
     } finally {
@@ -102,16 +141,104 @@ export function createAppState() {
       cancelAnimationFrame(frame);
       flushPending();
       setProgress(null);
-      importing = false;
+      busy = false;
+      writing = false;
     }
     const next = queued;
     queued = [];
     if (next.length) void importPaths(next);
+    return summary;
+  }
+
+  async function importPaths(paths: string[]) {
+    if (!paths.length) return;
+    if (busy) {
+      queued.push(...paths);
+      setMessage("Queued: these files are added when the current task ends.");
+      return;
+    }
+    await runTask<ImportEvent, ImportSummary>(
+      "Importing",
+      "import_paths",
+      { paths },
+      (e) => {
+        pendingTracks.push(...e.tracks);
+        pendingErrors.push(...e.errors);
+        if (!frame) frame = requestAnimationFrame(flushPending);
+      },
+      (s, secs) => {
+        const failed = s.failed ? `, ${s.failed} failed` : "";
+        return `${s.cancelled ? "Import cancelled" : "Imported"}: ${s.imported} files${failed} in ${secs} s.`;
+      },
+    );
+  }
+
+  /** Replaces rows that were written or re-read, and records per-row errors. */
+  function applyResults(results: FileResult[], saved: boolean) {
+    const updated = new Map<TrackId, Track>();
+    for (const r of results) if (r.id && r.track) updated.set(r.id, r.track);
+    if (updated.size) setTracks((ts) => ts.map((t) => updated.get(t.id) ?? t));
+    setRowErrors((d) => {
+      for (const r of results) {
+        if (!r.id) continue;
+        if (r.error) d[r.id] = r.error;
+        else delete d[r.id];
+      }
+    });
+    if (saved) {
+      const ok = new Set(results.filter((r) => r.id && r.track && !r.error).map((r) => r.id));
+      if (!ok.size) return;
+      setPending((d) => {
+        for (const id of ok) delete d[id];
+      });
+      // The saved values are on disk now: older pending steps of these rows no longer apply.
+      setHistory((h) => forgetRows(h, ok));
+    }
+  }
+
+  async function refreshHistory() {
+    setOperations(await invoke<OperationInfo[]>("history_list").catch(() => operations()));
+  }
+
+  function step(changes: Change[]) {
+    if (!changes.length) return;
+    setPending((d) => applyChanges(d, changes, "after"));
+    setHistory((h) => record(h, changes));
+  }
+
+  /** Rows whose pending edits would be lost; asks before going on. */
+  async function confirmDiscard(ids: Iterable<TrackId>, action: string): Promise<boolean> {
+    let n = 0;
+    for (const id of ids) if (pending[id]) n++;
+    if (!n) return true;
+    return confirm(`${plural(n, "row has", "rows have")} unsaved edits. ${action} anyway? The edits are lost.`, {
+      title: "Unsaved edits",
+      kind: "warning",
+      okLabel: action,
+      cancelLabel: "Cancel",
+    }).catch(() => false);
+  }
+
+  function forget(ids: Set<TrackId>) {
+    setPending((d) => {
+      for (const id of ids) delete d[id];
+    });
+    setRowErrors((d) => {
+      for (const id of ids) delete d[id];
+    });
+    setHistory((h) => forgetRows(h, ids));
   }
 
   return {
-    tracks, errors, progress, message, query, setQuery, sort, columns, columnIds, view,
-    selection, selectedInView, cursor, panel, setPanel,
+    tracks, errors, progress, message, query, setQuery, sort, columns, columnIds, view, byId,
+    selection, selectedInView, cursor, activeColumn, setActiveColumn, panel, setPanel,
+    pending, history, rowErrors, editing, setEditing, safeMode, setSafeMode, operations, unsaved, changedOnDisk,
+    failedRows,
+    isBusy: () => progress() !== null,
+    isWriting: () => {
+      const p = progress();
+      return !!p && p.label !== "Importing";
+    },
 
     importPaths,
     async openFiles() {
@@ -126,7 +253,10 @@ export function createAppState() {
       );
       if (picked) await importPaths(picked);
     },
-    cancelImport: () => invoke("cancel_import"),
+    cancelTask() {
+      queued = [];
+      return invoke("cancel_task");
+    },
 
     toggleColumn(id: ColumnId) {
       setColumnIds((ids) => (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]));
@@ -135,11 +265,12 @@ export function createAppState() {
       setSort((s) => ({ column, dir: s?.column.id === column.id && s.dir === "asc" ? "desc" : "asc" }));
     },
 
-    click(index: number, mods: { toggle: boolean; range: boolean }) {
+    click(index: number, mods: { toggle: boolean; range: boolean }, column?: ColumnId) {
       const v = view();
       if (!v[index]) return;
       setSelection(clickSelect(selection(), v, index, mods));
       setCursor(v[index].id);
+      if (column) setActiveColumn(column);
     },
     selectAll() {
       setSelection({ ids: new Set(view().map((t) => t.id)), anchor: selection().anchor });
@@ -155,19 +286,138 @@ export function createAppState() {
       return index;
     },
 
+    // Editing ---------------------------------------------------------------
+
+    /** Opens the cell editor; `column` defaults to the active or first editable column. */
+    startEdit(id: TrackId | null = cursor(), column: ColumnId | null = activeColumn()) {
+      if (id == null || writing) return;
+      const editable = columns().filter((c) => c.field);
+      const col = editable.find((c) => c.id === column) ?? editable[0];
+      if (!col) return;
+      setActiveColumn(col.id);
+      setEditing({ id, column: col.id });
+    },
+    /** Commits the editor and opens the next (or previous) editable cell, wrapping across rows. Returns its row index. */
+    editNext(id: TrackId, column: ColumnId, back: boolean): number | null {
+      const cols = columns().filter((c) => c.field).map((c) => c.id);
+      const v = view();
+      let row = v.findIndex((t) => t.id === id);
+      let ci = cols.indexOf(column) + (back ? -1 : 1);
+      if (ci >= cols.length) [ci, row] = [0, row + 1];
+      else if (ci < 0) [ci, row] = [cols.length - 1, row - 1];
+      if (row < 0 || row >= v.length) {
+        setEditing(null);
+        return null;
+      }
+      if (v[row].id !== id) {
+        setSelection(clickSelect(selection(), v, row, { toggle: false, range: false }));
+        setCursor(v[row].id);
+      }
+      setActiveColumn(cols[ci]);
+      setEditing({ id: v[row].id, column: cols[ci] });
+      return row;
+    },
+    /** Sets fields on rows as one undo step. */
+    edit(ids: readonly TrackId[], values: Partial<Record<Field, Value>>) {
+      if (writing) return;
+      const rows = ids.map((id) => byId().get(id)).filter((t): t is Track => !!t);
+      step(Object.entries(values).flatMap(([f, v]) => makeChanges(rows, pending, f as Field, v as Value)));
+    },
+    undo() {
+      if (writing) return;
+      const { history: h, step: s } = undoStep(history());
+      if (!s) return;
+      setHistory(h);
+      setPending((d) => applyChanges(d, s, "before"));
+    },
+    redo() {
+      if (writing) return;
+      const { history: h, step: s } = redoStep(history());
+      if (!s) return;
+      setHistory(h);
+      setPending((d) => applyChanges(d, s, "after"));
+    },
+    revertSelected() {
+      if (writing) return;
+      step(revertChanges(selectedInView(), pending));
+    },
+
+    // Applied operations ----------------------------------------------------
+
+    async save(onlySelected: boolean) {
+      if (busy) return;
+      const only = onlySelected ? new Set(selectedInView()) : null;
+      const items: SaveItem[] = [];
+      for (const key of Object.keys(pending)) {
+        const id = Number(key);
+        if (only && !only.has(id)) continue;
+        const edits = Object.entries(pending[id]).map(([field, value]) => ({ field, value }) as FieldEdit);
+        items.push({ id, edits });
+      }
+      if (!items.length) return;
+      setEditing(null);
+      writing = true;
+      await runTask<TaskEvent, TaskSummary>(
+        "Saving",
+        "save_tags",
+        // Plain copies: the values are store proxies.
+        { items: JSON.parse(JSON.stringify(items)), safe: safeMode() },
+        (e) => applyResults(e.results, true),
+        (s, secs) => {
+          const failed = s.failed ? `, ${s.failed} failed (see the marked rows)` : "";
+          return `${s.cancelled ? "Save cancelled" : "Saved"}: ${plural(s.succeeded, "file", "files")}${failed} in ${secs} s.`;
+        },
+      );
+      await refreshHistory();
+    },
+    async undoOperation(id: number) {
+      if (busy) return;
+      setEditing(null);
+      writing = true;
+      await runTask<TaskEvent, TaskSummary>(
+        "Undoing",
+        "undo_operation",
+        { id, safe: safeMode() },
+        (e) => applyResults(e.results, false),
+        (s, secs) => {
+          const failed = s.failed ? `, ${s.failed} skipped (changed since the save, see the marked rows)` : "";
+          return `Undone: ${plural(s.succeeded, "file", "files")} restored${failed} in ${secs} s.`;
+        },
+      );
+      await refreshHistory();
+    },
+    refreshHistory,
+    /** Re-reads rows that were skipped as changed on disk; their pending edits stay. */
+    async reloadChanged() {
+      const ids = changedOnDisk();
+      if (busy || !ids.length) return;
+      try {
+        applyResults(await invoke<FileResult[]>("reload_tracks", { ids }), false);
+        setMessage(`Reloaded ${plural(ids.length, "file", "files")}. Their edits are still pending.`);
+      } catch (e) {
+        setMessage(errorMessage(e));
+      }
+    },
+
+    // List ------------------------------------------------------------------
+
     async removeSelected() {
       const ids = new Set(selectedInView());
-      if (!ids.size) return;
+      if (writing || !ids.size || !(await confirmDiscard(ids, "Remove"))) return;
       await invoke("remove_tracks", { ids: [...ids] });
       setTracks((t) => t.filter((x) => !ids.has(x.id)));
+      forget(ids);
       setSelection({ ids: new Set(), anchor: null });
     },
     async clearList() {
+      if (busy || !(await confirmDiscard(Object.keys(pending).map(Number), "Clear"))) return;
       await invoke("clear_tracks");
+      forget(new Set(tracks().map((t) => t.id)));
       setTracks([]);
       setErrors([]);
       setSelection({ ids: new Set(), anchor: null });
       setCursor(null);
+      setEditing(null);
       setMessage("");
     },
   };

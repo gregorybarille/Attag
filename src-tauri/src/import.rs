@@ -20,7 +20,10 @@ pub fn run(
     cancel: &AtomicBool,
     mut emit: impl FnMut(ImportEvent),
 ) -> ImportSummary {
-    let known = lock(session).paths().clone();
+    let (known, generation) = {
+        let s = lock(session);
+        (s.paths().clone(), s.generation())
+    };
     let (paths, scan_errors) = scan::collect(inputs, &known, cancel, |found| {
         if found % SCAN_REPORT == 0 {
             emit(ImportEvent::Scanning { found });
@@ -49,6 +52,11 @@ pub fn run(
         let mut errors = Vec::new();
         {
             let mut s = lock(session);
+            // The list was cleared (for example by a webview reload): these rows have no table.
+            if s.generation() != generation {
+                summary.cancelled = true;
+                break;
+            }
             for (path, result) in results.into_iter().flatten() {
                 done += 1;
                 match result {

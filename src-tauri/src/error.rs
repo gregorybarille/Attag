@@ -3,8 +3,10 @@ use serde::{Serialize, Serializer};
 /// Errors returned to the frontend as `{ kind, message }`. `kind` is stable.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
-    #[error("An import is already running.")]
+    #[error("Another task is running. Wait for it to finish.")]
     Busy,
+    #[error("That operation is no longer the newest one. Refresh the history.")]
+    Stale,
     #[error("A background task failed: {0}")]
     Task(String),
 }
@@ -13,6 +15,7 @@ impl AppError {
     fn kind(&self) -> &'static str {
         match self {
             AppError::Busy => "Busy",
+            AppError::Stale => "Stale",
             AppError::Task(_) => "Task",
         }
     }

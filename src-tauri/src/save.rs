@@ -1,0 +1,319 @@
+//! Save tags and undo it (SPEC 5.5, 5.6): parallel, cancellable between files,
+//! one result per file, journaled.
+
+use crate::log::WriteLog;
+use crate::model::{FileError, FileResult, SaveItem, TaskEvent, TaskSummary, Track, TrackId};
+use crate::read::read_track;
+use crate::session::{FileRecord, JournalEntry, Session, lock};
+use crate::write::{self, Previous, WriteError};
+use rayon::prelude::*;
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Files per streamed batch.
+const BATCH: usize = 64;
+
+fn file_error(e: WriteError) -> FileError {
+    let kind = if matches!(e, WriteError::ChangedOnDisk) {
+        "ChangedOnDisk"
+    } else {
+        "Write"
+    };
+    FileError {
+        kind,
+        message: e.to_string(),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Reads a file back after a write. The write itself succeeded, so a read
+/// failure still yields the new size and modified time for the journal.
+fn read_back(path: &Path, id: TrackId) -> (Result<Track, FileError>, u64, u64) {
+    match read_track(path) {
+        Ok(mut t) => {
+            t.id = id;
+            let (size, mtime) = (t.size_bytes, t.modified_ms);
+            (Ok(t), size, mtime)
+        }
+        Err(reason) => {
+            let meta = std::fs::metadata(path).ok();
+            let size = meta.as_ref().map_or(0, |m| m.len());
+            let mtime = meta.as_ref().map_or(0, crate::read::modified_ms);
+            let message = format!("Saved, but the file could not be read back: {reason}");
+            (
+                Err(FileError {
+                    kind: "Write",
+                    message,
+                }),
+                size,
+                mtime,
+            )
+        }
+    }
+}
+
+struct Done {
+    id: TrackId,
+    result: Result<Track, FileError>,
+    /// Size and modified time after a write; `None` if nothing was written.
+    written: Option<(u64, u64)>,
+    /// What to journal for this file, for operations that are journaled.
+    /// With the file's size and modified time just before the write.
+    previous: Option<(std::path::PathBuf, Previous, (u64, u64))>,
+}
+
+impl Done {
+    fn failed(id: TrackId, e: FileError) -> Self {
+        Done {
+            id,
+            result: Err(e),
+            written: None,
+            previous: None,
+        }
+    }
+}
+
+/// Runs `work` over `items` in parallel batches, streams the results, and
+/// records each written file's new size and modified time in the session.
+fn run_batches<T: Sync>(
+    session: &Mutex<Session>,
+    items: &[T],
+    cancel: &AtomicBool,
+    emit: &mut impl FnMut(TaskEvent),
+    work: impl Fn(&T) -> Done + Sync,
+) -> (TaskSummary, Vec<JournalEntry>) {
+    let mut summary = TaskSummary::default();
+    let mut entries = Vec::new();
+    let mut done = 0;
+    emit(TaskEvent::Started { total: items.len() });
+    for chunk in items.chunks(BATCH) {
+        let finished: Vec<Done> = chunk
+            .par_iter()
+            .filter_map(|item| (!cancel.load(Ordering::Relaxed)).then(|| work(item)))
+            .collect();
+        let mut results = Vec::with_capacity(finished.len());
+        {
+            let mut s = lock(session);
+            for d in finished {
+                done += 1;
+                if let Some((size, modified_ms)) = d.written {
+                    s.update(d.id, size, modified_ms);
+                    if let Some((path, previous, before)) = d.previous {
+                        entries.push(JournalEntry {
+                            path,
+                            previous,
+                            size,
+                            modified_ms,
+                            before,
+                        });
+                    }
+                }
+                match d.result {
+                    Ok(t) => {
+                        summary.succeeded += 1;
+                        results.push(FileResult {
+                            id: d.id,
+                            track: Some(t),
+                            error: None,
+                        });
+                    }
+                    Err(e) => {
+                        summary.failed += 1;
+                        results.push(FileResult {
+                            id: d.id,
+                            track: None,
+                            error: Some(e),
+                        });
+                    }
+                }
+            }
+        }
+        emit(TaskEvent::Batch { results, done });
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    summary.cancelled = done < items.len();
+    (summary, entries)
+}
+
+/// Writes each item's edits to its file and journals the previous tags as one operation.
+pub fn save(
+    session: &Mutex<Session>,
+    items: &[SaveItem],
+    safe: bool,
+    cancel: &AtomicBool,
+    log: &WriteLog,
+    mut emit: impl FnMut(TaskEvent),
+) -> TaskSummary {
+    let records: Vec<(TrackId, Option<FileRecord>, &[crate::model::FieldEdit])> = {
+        let s = lock(session);
+        items
+            .iter()
+            .map(|i| (i.id, s.get(i.id).cloned(), i.edits.as_slice()))
+            .collect()
+    };
+    let (summary, entries) = run_batches(
+        session,
+        &records,
+        cancel,
+        &mut emit,
+        |(id, record, edits)| {
+            let id = *id;
+            let Some(r) = record else {
+                let e = FileError {
+                    kind: "Missing",
+                    message: "The row is no longer in the list.".into(),
+                };
+                return Done::failed(id, e);
+            };
+            let written = write::check_unchanged(&r.path, r.size, r.modified_ms)
+                .and_then(|()| write::save(&r.path, edits, safe));
+            match written {
+                Err(e) => {
+                    let e = file_error(e);
+                    log.record("save", &r.path, Err(&e));
+                    Done::failed(id, e)
+                }
+                Ok(previous) => {
+                    log.record("save", &r.path, Ok(()));
+                    let (result, size, modified_ms) = read_back(&r.path, id);
+                    let previous = Some((r.path.clone(), previous, (r.size, r.modified_ms)));
+                    Done {
+                        id,
+                        result,
+                        written: Some((size, modified_ms)),
+                        previous,
+                    }
+                }
+            }
+        },
+    );
+    if !entries.is_empty() {
+        let n = entries.len();
+        let label = format!("Save tags ({n} {})", if n == 1 { "file" } else { "files" });
+        lock(session).push_operation(label, now_ms(), entries);
+    }
+    emit(TaskEvent::Finished {
+        summary: summary.clone(),
+    });
+    summary
+}
+
+/// Undoes the newest applied operation if its id is `op_id`; `None` if it is
+/// not the newest. Not cancellable: a half-undone operation could not be
+/// undone again, and restoring is as fast as saving. Files changed
+/// since the operation are skipped with `ChangedOnDisk`. Results carry the id
+/// of the row showing each file, or 0 if it is no longer in the list.
+pub fn undo(
+    session: &Mutex<Session>,
+    op_id: u64,
+    safe: bool,
+    log: &WriteLog,
+    mut emit: impl FnMut(TaskEvent),
+) -> Option<TaskSummary> {
+    let (op, ids) = {
+        let mut s = lock(session);
+        if s.journal.last().map(|o| o.id) != Some(op_id) {
+            return None;
+        }
+        let op = s.journal.pop()?;
+        let paths: HashSet<&Path> = op.entries.iter().map(|e| e.path.as_path()).collect();
+        let ids = s.ids_of(&paths);
+        (op, ids)
+    };
+    let (summary, restored) = run_batches(
+        session,
+        &op.entries,
+        &AtomicBool::new(false),
+        &mut emit,
+        |e: &JournalEntry| {
+            let id = ids.get(&e.path).copied().unwrap_or(0);
+            let restored = write::check_unchanged(&e.path, e.size, e.modified_ms)
+                .and_then(|()| write::restore(&e.path, &e.previous, safe));
+            match restored {
+                Err(err) => {
+                    let err = file_error(err);
+                    log.record("undo", &e.path, Err(&err));
+                    Done::failed(id, err)
+                }
+                Ok(()) => {
+                    log.record("undo", &e.path, Ok(()));
+                    let (result, size, modified_ms) = read_back(&e.path, id);
+                    Done {
+                        id,
+                        result,
+                        written: Some((size, modified_ms)),
+                        // Returned so older entries for this file can take its new size and time.
+                        previous: Some((e.path.clone(), e.previous.clone(), e.before)),
+                    }
+                }
+            }
+        },
+    );
+    // The restore rewrote these files. An older entry that recorded a file
+    // exactly as this operation found it is still valid and takes the new
+    // size and time; one that does not (the file changed in between) stays
+    // stale, so its undo is skipped as changed on disk.
+    if !restored.is_empty() {
+        let after: std::collections::HashMap<&Path, &JournalEntry> =
+            restored.iter().map(|e| (e.path.as_path(), e)).collect();
+        let mut s = lock(session);
+        for entry in s.journal.iter_mut().flat_map(|o| o.entries.iter_mut()) {
+            if let Some(r) = after.get(entry.path.as_path())
+                && (entry.size, entry.modified_ms) == r.before
+            {
+                entry.size = r.size;
+                entry.modified_ms = r.modified_ms;
+            }
+        }
+    }
+    emit(TaskEvent::Finished {
+        summary: summary.clone(),
+    });
+    Some(summary)
+}
+
+/// Re-reads files (after `ChangedOnDisk`) and records their new size and modified time.
+pub fn reload(session: &Mutex<Session>, ids: &[TrackId]) -> Vec<FileResult> {
+    let records: Vec<_> = {
+        let s = lock(session);
+        ids.iter()
+            .filter_map(|&id| s.get(id).map(|r| (id, r.path.clone())))
+            .collect()
+    };
+    let read: Vec<_> = records
+        .par_iter()
+        .map(|(id, path)| (*id, read_track(path)))
+        .collect();
+    let mut s = lock(session);
+    read.into_iter()
+        .map(|(id, r)| match r {
+            Ok(mut t) => {
+                t.id = id;
+                s.update(id, t.size_bytes, t.modified_ms);
+                FileResult {
+                    id,
+                    track: Some(t),
+                    error: None,
+                }
+            }
+            Err(message) => FileResult {
+                id,
+                track: None,
+                error: Some(FileError {
+                    kind: "Write",
+                    message,
+                }),
+            },
+        })
+        .collect()
+}
