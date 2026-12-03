@@ -302,7 +302,22 @@ fn edit_id3(mut tag: Id3v2Tag, edits: &[FieldEdit]) -> Id3v2Tag {
         }
     }
     tag.retain(|f| !touched(f.id_str()));
-    let part = split_edit(part, |g| edits.iter().for_each(|e| apply(g, e)));
+    let part = split_edit(part, |g| {
+        edits.iter().for_each(|e| apply(g, e));
+        // TRCK and TPOS hold "number/total": clearing the number alone would leave "0/total",
+        // read back as number 0. A total the user set (with no number) is kept as written.
+        let has = |f: fn(&FieldEdit) -> bool| edits.iter().any(f);
+        if has(|e| matches!(e, FieldEdit::TrackNo(None)))
+            && !has(|e| matches!(e, FieldEdit::TrackTotal(_)))
+        {
+            g.remove_key(ItemKey::TrackTotal);
+        }
+        if has(|e| matches!(e, FieldEdit::DiscNo(None)))
+            && !has(|e| matches!(e, FieldEdit::DiscTotal(_)))
+        {
+            g.remove_key(ItemKey::DiscTotal);
+        }
+    });
     for f in part {
         drop(tag.insert(f));
     }
@@ -345,6 +360,27 @@ fn edit_values(edit: &FieldEdit) -> Vec<String> {
         .collect()
 }
 
+/// Splits a stored `n/t` (`TRACKNUMBER=3/12`) into the number and its total key, in place, so an edit
+/// of one keeps the other. Only called when the number or the total is edited: other edits keep `3/12`
+/// as written. A total stored under its own key already wins, so none is added then.
+fn split_number(items: &mut Vec<(String, String)>, number: &str, totals: &[&str]) {
+    let has_total = items
+        .iter()
+        .any(|(k, _)| totals.iter().any(|t| t.eq_ignore_ascii_case(k)));
+    let Some(i) = items
+        .iter()
+        .position(|(k, v)| k.eq_ignore_ascii_case(number) && v.contains('/'))
+    else {
+        return;
+    };
+    let (n, t) = items[i].1.split_once('/').unwrap_or_default();
+    let (n, t) = (n.trim().to_owned(), t.trim().to_owned());
+    items[i].1 = n;
+    if !has_total && !t.is_empty() {
+        items.insert(i + 1, (totals[0].to_owned(), t));
+    }
+}
+
 /// Replaces the edited keys and keeps every other item, the vendor string and
 /// the pictures as they were, in their original order.
 fn edit_vorbis(tag: &mut VorbisComments, edits: &[FieldEdit]) {
@@ -353,10 +389,17 @@ fn edit_vorbis(tag: &mut VorbisComments, edits: &[FieldEdit]) {
             .iter()
             .any(|e| vorbis_keys(e).iter().any(|c| c.eq_ignore_ascii_case(k)))
     };
-    let all: Vec<(String, String)> = tag
+    let mut all: Vec<(String, String)> = tag
         .items()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
+    let touches = |f: fn(&FieldEdit) -> bool| edits.iter().any(f);
+    if touches(|e| matches!(e, FieldEdit::TrackNo(_) | FieldEdit::TrackTotal(_))) {
+        split_number(&mut all, "TRACKNUMBER", &["TRACKTOTAL", "TOTALTRACKS"]);
+    }
+    if touches(|e| matches!(e, FieldEdit::DiscNo(_) | FieldEdit::DiscTotal(_))) {
+        split_number(&mut all, "DISCNUMBER", &["DISCTOTAL", "TOTALDISCS"]);
+    }
     // Empty the list first: `remove` reorders the items it leaves behind.
     for (k, _) in &all {
         drop(tag.remove(k));

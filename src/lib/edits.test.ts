@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Track } from "../types";
 import {
-  applyChanges, countEdits, current, forgetRows, makeChanges, parseValue, record, redoStep, revertChanges, undoStep,
+  applyChanges, current, forgetRows, makeChanges, parseValue, record, redoStep, revertChanges, undoStep,
   type History, type Pending,
 } from "./edits";
 
@@ -55,9 +55,9 @@ describe("edit history", () => {
     const t = track({ artists: ["A", "B"] });
     const pending: Pending = {};
     applyChanges(pending, makeChanges([t], pending, "artists", ["A"]), "after");
-    expect(countEdits(pending)).toBe(1);
+    expect(pending[t.id]).toEqual({ artists: ["A"] });
     applyChanges(pending, makeChanges([t], pending, "artists", ["A", "B"]), "after");
-    expect(countEdits(pending)).toBe(0);
+    expect(pending[t.id]).toBeUndefined();
   });
 
   it("a new edit clears redo", () => {

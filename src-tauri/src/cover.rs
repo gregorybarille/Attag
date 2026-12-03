@@ -96,6 +96,9 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path).inspect_err(|_| drop(std::fs::remove_file(&tmp)))
 }
 
+/// Largest image file accepted from disk; downloads are capped at 25 MB.
+const MAX_FILE_BYTES: u64 = 50 << 20;
+
 /// Largest image side decoded; bigger images are refused before decoding,
 /// so a small file cannot expand into gigabytes.
 const MAX_SIDE: u32 = 10_000;
@@ -231,6 +234,25 @@ pub fn undo_dir(cache: &Path) -> PathBuf {
     cache.join("undo").join(std::process::id().to_string())
 }
 
+/// Deletes the files in `dir` last modified more than `max_age` ago: the download cache and the
+/// thumbnails only grow otherwise. A thumbnail deleted while still in use is made again on demand.
+pub fn prune(dir: &Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if old {
+            drop(std::fs::remove_file(e.path()));
+        }
+    }
+}
+
 /// Deletes undo pictures of instances that are no longer running: the
 /// journal that referred to them died with them.
 pub fn clean_undo(cache: &Path) {
@@ -316,7 +338,15 @@ fn picture_of(source: &Source, cache: &Path, embed: Embed) -> Result<Option<Pict
         }
         Source::Candidate { .. } => return Err("Invalid image key.".into()),
         Source::File { path } => {
-            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?
+            let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+            // Checked before reading: the file is read whole into memory.
+            if std::fs::metadata(path).map_err(failed)?.len() > MAX_FILE_BYTES {
+                return Err(format!(
+                    "The image file is too large (over {} MB).",
+                    MAX_FILE_BYTES >> 20
+                ));
+            }
+            std::fs::read(path).map_err(failed)?
         }
     };
     prepare(bytes, embed).map(Some)

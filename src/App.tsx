@@ -103,14 +103,24 @@ export function App() {
       })
       .then((u) => (disposed ? u() : (unlisten = u)));
 
-    // Closing with unsaved edits asks first. Tauri closes the window unless the handler prevents it.
+    // Closing (the close button or Quit, which closes the window) asks first while files are being written
+    // or edits are unsaved. Tauri closes the window unless the handler prevents it.
     let unlistenClose: (() => void) | undefined;
     void getCurrentWindow()
       .onCloseRequested(async (e) => {
-        if (!app.unsaved()) return;
+        // Text in an open cell editor counts: its blur commits it. Other focus stays, for after Cancel.
+        const el = document.activeElement;
+        if (el instanceof HTMLInputElement && el.type !== "checkbox" && el.closest("[role=grid]")) el.blur();
+        flush();
         const n = app.unsaved();
-        const ok = await confirm(`There ${n === 1 ? "is 1 unsaved edit" : `are ${n} unsaved edits`}. Quit anyway? The edits are lost.`, {
-          title: "Unsaved edits",
+        const question = app.isWriting()
+          ? "Files are being written. Quitting now can leave a file half-written. Quit anyway?"
+          : n
+            ? `There ${n === 1 ? "is 1 unsaved edit" : `are ${n} unsaved edits`}. Quit anyway? The edits are lost.`
+            : null;
+        if (!question) return;
+        const ok = await confirm(question, {
+          title: app.isWriting() ? "Writing files" : "Unsaved edits",
           kind: "warning",
           okLabel: "Quit",
           cancelLabel: "Cancel",
@@ -325,7 +335,15 @@ function EmptyState() {
 }
 
 /** A dropdown that closes on Escape (without closing the side panel) and on a click outside. */
-function Dropdown(props: { label: string; button: (open: boolean, toggle: () => void) => unknown; width: string; children: (close: () => void) => unknown }) {
+/** A button with a floating panel. `place` positions the panel (default: below, right-aligned); `menu` gives it the menu role. */
+function Dropdown(props: {
+  label: string;
+  button: (open: boolean, toggle: () => void) => unknown;
+  width: string;
+  place?: string;
+  menu?: boolean;
+  children: (close: () => void) => unknown;
+}) {
   const [open, setOpen] = createSignal(false);
   return (
     <div
@@ -340,7 +358,11 @@ function Dropdown(props: { label: string; button: (open: boolean, toggle: () => 
       {props.button(open(), () => setOpen((o) => !o)) as never}
       <Show when={open()}>
         <div class="fixed inset-0 z-20" onClick={() => setOpen(false)} />
-        <div class={["absolute right-0 z-30 mt-1 rounded-md border bg-popover p-1 shadow-lg", props.width]} role="group" aria-label={props.label}>
+        <div
+          class={["absolute z-30 rounded-md border bg-popover p-1 shadow-lg", props.place ?? "right-0 mt-1", props.width]}
+          role={props.menu ? "menu" : "group"}
+          aria-label={props.label}
+        >
           {props.children(() => setOpen(false)) as never}
         </div>
       </Show>
@@ -471,7 +493,7 @@ function SelectionBar(props: { hasEdits: boolean }) {
           <Icon name="edit" />
           Edit tags
         </button>
-        <CoverMenu up />
+        <CoverMenu />
         <button class={btn.ghost} disabled={!props.hasEdits || app.isWriting()} onClick={() => app.revertSelected()} data-tip="Discard the unsaved edits of the selected rows">
           <Icon name="undo" />
           Revert
@@ -573,60 +595,52 @@ function HelpMenu(props: { onShortcuts: () => void }) {
   );
 }
 
-/** Cover actions on the selected rows. `up` opens the menu above the button (in the bar at the bottom). */
-function CoverMenu(props: { up?: boolean }) {
+/** Cover actions on the selected rows, in the selection bar at the bottom: the menu opens upward. */
+function CoverMenu() {
   const app = useContext(AppContext);
-  const [open, setOpen] = createSignal(false);
   const none = () => app.selectedInView().length === 0;
   const item = "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent disabled:pointer-events-none disabled:opacity-40";
-  const run = (f: () => void) => {
-    setOpen(false);
-    f();
-  };
   return (
-    <div
-      class="relative"
-      onKeyDown={(e) => {
-        // Escape closes the open menu only, not the side panel too.
-        if (e.key === "Escape" && open()) {
-          e.stopPropagation();
-          setOpen(false);
-        }
-      }}
+    <Dropdown
+      label="Cover"
+      width="w-56"
+      place="bottom-full left-0 mb-1"
+      menu
+      button={(open, toggle) => (
+        <button
+          class={btn.action}
+          data-tip="Find, set or remove the cover of the selected files"
+          aria-haspopup="true"
+          aria-expanded={open ? "true" : "false"}
+          aria-pressed={app.panel() === "cover" ? "true" : "false"}
+          onClick={toggle}
+        >
+          <Icon name="image" />
+          Cover
+          <Icon name="chevronDown" class="size-3.5" />
+        </button>
+      )}
     >
-      <button
-        class={btn.action}
-        data-tip="Find, set or remove the cover of the selected files"
-        aria-haspopup="true"
-        aria-expanded={open() ? "true" : "false"}
-        aria-pressed={app.panel() === "cover" ? "true" : "false"}
-        onClick={() => setOpen((o) => !o)}
-      >
-        <Icon name="image" />
-        Cover
-        <Icon name="chevronDown" class="size-3.5" />
-      </button>
-      <Show when={open()}>
-        <div class="fixed inset-0 z-20" onClick={() => setOpen(false)} />
-        <div class={["absolute z-30 w-56 rounded-md border bg-popover p-1 shadow-lg", props.up ? "bottom-full left-0 mb-1" : "right-0 mt-1"]} role="menu">
-          <button role="menuitem" class={item} disabled={none()} onClick={() => run(() => app.setPanel("cover"))}>
+      {(close) => (
+        <>
+          <button role="menuitem" class={item} disabled={none()} onClick={() => (close(), app.setPanel("cover"))}>
             <Icon name="search" />
             Find cover…
           </button>
-          <button role="menuitem" class={item} disabled={none() || app.isBusy()} onClick={() => run(() => void app.setCoverFromFile())}>
+          <button role="menuitem" class={item} disabled={none() || app.isBusy()} onClick={() => (close(), void app.setCoverFromFile())}>
             <Icon name="filePlus" />
             Set cover from file…
           </button>
-          <button role="menuitem" class={item} disabled={none() || app.isBusy()} onClick={() => run(() => void app.removeCover())}>
+          <button role="menuitem" class={item} disabled={none() || app.isBusy()} onClick={() => (close(), void app.removeCover())}>
             <Icon name="x" />
             Remove cover…
           </button>
           <Show when={none()}>
             <p class="px-2 py-1 text-xs text-muted-foreground">Select files first.</p>
           </Show>
-        </div>
-      </Show>
-    </div>
+        </>
+      )}
+    </Dropdown>
   );
 }
 

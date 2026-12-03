@@ -16,6 +16,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Files per streamed batch.
 pub(crate) const BATCH: usize = 64;
 
+/// A file with no row (row id 0: the list was cleared) cannot be named by the frontend, so its
+/// error message starts with the path.
+pub(crate) fn named(id: TrackId, path: &Path, mut err: FileError) -> FileError {
+    if id == 0 {
+        err.message = format!("{}: {}", path.display(), err.message);
+    }
+    err
+}
+
 pub(crate) fn file_error(e: WriteError) -> FileError {
     match e {
         WriteError::ChangedOnDisk => FileError {
@@ -269,7 +278,7 @@ pub fn undo(
                 Err(err) => {
                     let err = file_error(err);
                     log.record("undo", &e.path, Err(&err));
-                    Done::failed(id, err)
+                    Done::failed(id, named(id, &e.path, err))
                 }
                 Ok(()) => {
                     log.record("undo", &e.path, Ok(()));

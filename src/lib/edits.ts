@@ -104,12 +104,6 @@ export function forgetRows(h: History, ids: Set<TrackId>): History {
   return { undo: keep(h.undo), redo: keep(h.redo) };
 }
 
-export function countEdits(pending: Pending): number {
-  let n = 0;
-  for (const id in pending) n += Object.keys(pending[id]).length;
-  return n;
-}
-
 // Parsing and validation of typed text, shared by the cell editor and the batch panel.
 
 export function displayValue(v: Value): string {

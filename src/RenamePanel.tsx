@@ -209,12 +209,13 @@ export function RenamePanel() {
       return;
     }
     // Recomputed in Rust from the rule, the ids and their edits, never from the preview on screen.
+    // The field comes from the same rule: the target may change while the preview is fetched.
+    const f = r.target as Field;
     const p = await fetchPreview(r, list, edits).catch((err) => void setFailure(errorMessage(err)));
-    const f = tagField();
-    if (!p || p.error || !f) return;
+    if (!p || p.error) return;
     const res = tagResults(p.rows, f);
     if (res.errors.size) return;
-    app.editEach(f, res.values);
+    app.editRows(new Map([...res.values].map(([id, v]) => [id, { [f]: v }])));
     app.setPanel(null);
   }
 

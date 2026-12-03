@@ -287,7 +287,7 @@ export function createAppState() {
           if ("errors" in e) for (const f of e.errors) failures.push({ path: f.path, message: f.reason });
           if ("results" in e) {
             for (const r of e.results) {
-              if (r.error) failures.push({ path: r.track?.path ?? byId().get(r.id)?.path ?? `row ${r.id}`, message: r.error.message });
+              if (r.error) failures.push({ path: r.track?.path ?? byId().get(r.id)?.path ?? "A file no longer in the list", message: r.error.message });
             }
           }
           onBatch(e as Extract<E, { kind: "batch" }>);
@@ -603,10 +603,6 @@ export function createAppState() {
       if (writing) return;
       const rows = ids.map((id) => byId().get(id)).filter((t): t is Track => !!t);
       step(Object.entries(values).flatMap(([f, v]) => makeChanges(rows, pending, f as Field, v as Value)));
-    },
-    /** Sets a value per row as one undo step (Power Rename on a tag field). */
-    editEach(field: Field, values: ReadonlyMap<TrackId, Value>) {
-      editRows(new Map([...values].map(([id, v]) => [id, { [field]: v }])));
     },
     editRows,
     editsOf,

@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MAX_BYTES: u64 = 10 << 20;
+
 #[derive(Default)]
 pub struct WriteLog(Mutex<Option<File>>);
 
@@ -24,10 +26,17 @@ impl WriteLog {
         Ok(log)
     }
 
-    /// Starts appending to `path`, creating its folder.
+    /// Starts appending to `path`, creating its folder. A log over 10 MB is first renamed to
+    /// `<name>.1` (replacing the previous one), so the log never grows without end.
     pub fn open_at(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
+        }
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_BYTES) {
+            let mut old = path.as_os_str().to_owned();
+            old.push(".1");
+            // If it cannot be set aside, keep appending: a long log beats no log.
+            let _ = std::fs::rename(path, old);
         }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
@@ -35,21 +44,21 @@ impl WriteLog {
     }
 
     pub fn record(&self, op: &str, path: &Path, outcome: Result<(), &FileError>) {
+        let path = clean(&path.display().to_string());
         let line = match outcome {
-            Ok(()) => format!("{op}\tok\t{}", path.display()),
-            Err(e) => format!(
-                "{op}\t{}\t{}\t{}",
-                e.kind,
-                path.display(),
-                clean(&e.message)
-            ),
+            Ok(()) => format!("{op}\tok\t{path}"),
+            Err(e) => format!("{op}\t{}\t{path}\t{}", e.kind, clean(&e.message)),
         };
         self.write(&line);
     }
 
     /// `rename ok|Write <from> <to> [message]`.
     pub fn record_rename(&self, from: &Path, to: &Path, error: Option<&str>) {
-        let (from, to) = (from.display(), to.display());
+        // A file name may hold a newline or a tab, which would split the line or its fields.
+        let (from, to) = (
+            clean(&from.display().to_string()),
+            clean(&to.display().to_string()),
+        );
         self.write(&match error {
             None => format!("rename\tok\t{from}\t{to}"),
             Some(m) => format!("rename\tWrite\t{from}\t{to}\t{}", clean(m)),
@@ -69,5 +78,5 @@ impl WriteLog {
 }
 
 fn clean(m: &str) -> String {
-    m.replace(['\n', '\t'], " ")
+    m.replace(['\n', '\r', '\t'], " ")
 }

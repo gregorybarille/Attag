@@ -1028,6 +1028,16 @@ fn execute(
             } else {
                 s.get(id).map(|r| r.track.clone())
             };
+            let error = m.error.map(|message| {
+                crate::save::named(
+                    id,
+                    &from,
+                    FileError {
+                        kind: "Rename",
+                        message,
+                    },
+                )
+            });
             if let Some((size, modified_ms)) = after {
                 entries.push(JournalEntry {
                     path: to,
@@ -1038,10 +1048,6 @@ fn execute(
                     before: (size, modified_ms),
                 });
             }
-            let error = m.error.map(|message| FileError {
-                kind: "Rename",
-                message,
-            });
             if error.is_some() {
                 summary.failed += 1;
             } else {
@@ -1135,7 +1141,11 @@ pub fn undo(
                 failed.push(FileResult {
                     id,
                     track: None,
-                    error: Some(crate::save::file_error(err)),
+                    error: Some(crate::save::named(
+                        id,
+                        &e.path,
+                        crate::save::file_error(err),
+                    )),
                 });
             }
         }

@@ -18,7 +18,6 @@ pub struct FileRecord {
 pub struct Session {
     next_id: TrackId,
     files: HashMap<TrackId, FileRecord>,
-    paths: HashSet<PathBuf>,
     /// Bumped by `clear`, so an import started before a clear can tell.
     generation: u64,
     /// Applied operations, oldest first. Kept for the whole app session, even across `clear`.
@@ -62,15 +61,16 @@ pub struct Operation {
 }
 
 impl Session {
-    pub fn paths(&self) -> &HashSet<PathBuf> {
-        &self.paths
+    /// The paths of the files in the list, built from the rows themselves so they can never disagree
+    /// (a separate set, updated file by file, lost a path in a chain rename such as a -> b, b -> c).
+    pub fn paths(&self) -> HashSet<PathBuf> {
+        self.files.values().map(|r| r.path.clone()).collect()
     }
 
     /// Registers a file and returns its new id.
     pub fn insert(&mut self, mut record: FileRecord) -> TrackId {
         self.next_id += 1;
         record.track.id = self.next_id;
-        self.paths.insert(record.path.clone());
         self.files.insert(self.next_id, record);
         self.next_id
     }
@@ -100,8 +100,6 @@ impl Session {
     /// Records that a file now lives at `path` (same row id) and returns its row.
     pub fn moved(&mut self, id: TrackId, path: &std::path::Path) -> Option<Track> {
         let r = self.files.get_mut(&id)?;
-        self.paths.remove(&r.path);
-        self.paths.insert(path.to_path_buf());
         r.path = path.to_path_buf();
         r.track.path = path.display().to_string();
         r.track.file_name = path
@@ -163,7 +161,6 @@ impl Session {
     pub fn clear(&mut self) {
         self.generation += 1;
         self.files.clear();
-        self.paths.clear();
     }
 }
 

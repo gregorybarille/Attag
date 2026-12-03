@@ -308,6 +308,13 @@ export function Table() {
       initial = input.value;
       input.focus();
       input.select();
+      // A row that scrolls out of view is removed with no blur: commit as a blur would, and close.
+      return () => {
+        if (closed) return;
+        commit();
+        const e = app.editing();
+        if (e?.id === props.track.id && e.column === props.column.id) app.setEditing(null);
+      };
     });
     const commit = () => {
       if (draft() === initial) {

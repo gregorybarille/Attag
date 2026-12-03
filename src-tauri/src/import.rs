@@ -22,7 +22,7 @@ pub fn run(
 ) -> ImportSummary {
     let (known, generation) = {
         let s = lock(session);
-        (s.paths().clone(), s.generation())
+        (s.paths(), s.generation())
     };
     let (paths, scan_errors) = scan::collect(inputs, &known, cancel, |found| {
         if found % SCAN_REPORT == 0 {

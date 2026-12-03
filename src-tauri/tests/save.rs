@@ -566,3 +566,92 @@ fn safe_mode_saves_a_file_with_the_longest_allowed_name() {
         "temp file left"
     );
 }
+
+#[test]
+fn a_file_name_with_a_newline_or_tab_stays_on_one_log_line() {
+    let dir = TempDir::new();
+    let path = dir.path().join("writes.log");
+    let log = attag_lib::log::WriteLog::open(&path).unwrap();
+    log.record("save", std::path::Path::new("/m/a\nb\tc\rd.mp3"), Ok(()));
+    log.record_rename(
+        std::path::Path::new("/m/x\ny.mp3"),
+        std::path::Path::new("/m/z\tw.mp3"),
+        None,
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text:?}");
+    assert!(!text.contains('\r'), "{text:?}");
+    assert_eq!(lines[0].split('\t').count(), 4, "{text:?}");
+    assert_eq!(lines[1].split('\t').count(), 5, "{text:?}");
+}
+
+#[test]
+fn a_large_log_is_set_aside_when_opened() {
+    let dir = TempDir::new();
+    let path = dir.path().join("writes.log");
+    std::fs::write(&path, vec![b'x'; 11 << 20]).unwrap();
+    let log = attag_lib::log::WriteLog::open(&path).unwrap();
+    log.record("save", std::path::Path::new("/m/a.mp3"), Ok(()));
+    assert_eq!(
+        std::fs::metadata(dir.path().join("writes.log.1"))
+            .unwrap()
+            .len(),
+        11 << 20
+    );
+    assert!(std::fs::metadata(&path).unwrap().len() < 1000);
+}
+
+#[test]
+fn a_failed_undo_of_a_row_no_longer_listed_names_its_file() {
+    let dir = TempDir::new();
+    dir.copy("sample.mp3", "a.mp3");
+    let (session, tracks) = import_dir(&dir);
+    save::save(
+        &session,
+        &[title(&tracks[0], "Edited")],
+        false,
+        &AtomicBool::new(false),
+        &WriteLog::disabled(),
+        |_| {},
+    );
+    let path = &tracks[0].path;
+    std::fs::write(
+        path,
+        std::fs::read(path)
+            .unwrap()
+            .into_iter()
+            .chain([0u8])
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    // The list is cleared: the file has no row, so the frontend cannot look its path up.
+    lock(&session).clear();
+    let op = lock(&session).history()[0].id;
+    let mut events = Vec::new();
+    save::undo(&session, op, false, &WriteLog::disabled(), |e| {
+        events.push(e)
+    })
+    .unwrap();
+    let r = results(&events);
+    assert_eq!(r[0].id, 0);
+    let message = &r[0].error.as_ref().unwrap().message;
+    assert!(message.contains(path.as_str()), "{message}");
+}
+
+#[test]
+fn a_log_that_cannot_be_set_aside_is_still_written() {
+    let dir = TempDir::new();
+    let path = dir.path().join("writes.log");
+    std::fs::write(&path, vec![b'x'; 11 << 20]).unwrap();
+    // A folder in the way makes the rename fail.
+    std::fs::create_dir(dir.path().join("writes.log.1")).unwrap();
+    std::fs::write(dir.path().join("writes.log.1").join("f"), "").unwrap();
+    let log = attag_lib::log::WriteLog::open(&path).unwrap();
+    log.record("save", std::path::Path::new("/m/a.mp3"), Ok(()));
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .ends_with("/m/a.mp3\n")
+    );
+}

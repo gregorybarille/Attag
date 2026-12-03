@@ -14,9 +14,24 @@ pub mod settings;
 pub mod write;
 
 pub fn run() {
-    let result = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(commands::AppState::default())
+        .manage(commands::AppState::default());
+    // Only macOS gets a menu, as with Tauri's default: on Linux one would add a menu bar whose
+    // Undo item takes Ctrl+Z away from the app's own undo.
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(menu).on_menu_event(|app, event| {
+        use tauri::Manager;
+        if event.id() == QUIT {
+            // Closing goes through the window's close request, where unsaved edits and
+            // running writes are asked about first; the app quits once the window is gone.
+            match app.get_webview_window("main") {
+                Some(w) => drop(w.close()),
+                None => app.exit(0),
+            }
+        }
+    });
+    let result = builder
         .setup(|app| {
             use tauri::Manager;
             // A missing log never stops the app; writes then go unlogged.
@@ -43,6 +58,12 @@ pub fn run() {
             }
             if let Ok(dir) = app.path().app_cache_dir() {
                 crate::cover::clean_undo(&dir);
+                // Off the main thread: thousands of files may be checked.
+                let (http, thumbs) = (dir.join("http"), dir.join("thumbs"));
+                std::thread::spawn(move || {
+                    crate::cover::prune(&http, crate::search::MAX_AGE);
+                    crate::cover::prune(&thumbs, std::time::Duration::from_secs(90 * 24 * 3600));
+                });
                 let _ = app.state::<commands::AppState>().cache.set(dir);
             }
             Ok(())
@@ -96,7 +117,7 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .map(|app| {
-            // Saved when the window is asked to close and when the app quits (Cmd+Q sends no close request).
+            // Saved when the window is asked to close and when the app quits (Attag's Quit item closes the window first).
             app.run(|handle, event| {
                 use tauri::Manager;
                 let closing = matches!(
@@ -121,6 +142,33 @@ pub fn run() {
         eprintln!("Attag failed to start: {e}");
         std::process::exit(1);
     }
+}
+
+#[cfg(target_os = "macos")]
+const QUIT: &str = "quit";
+
+/// Tauri's default menu, with its Quit item replaced by one that closes the window. The standard
+/// item (Cmd+Q) makes macOS terminate the app at once, with no close request the app could stop,
+/// so unsaved edits were lost without a question.
+#[cfg(target_os = "macos")]
+fn menu<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{Menu, MenuItem};
+    let menu = Menu::default(handle)?;
+    if let Some(app_menu) = menu.items()?.first().and_then(|i| i.as_submenu().cloned()) {
+        // Quit is the app menu's last item in tauri 2.13's default menu.
+        if let Some(quit) = app_menu.items()?.last() {
+            app_menu.remove(quit)?;
+        }
+        let name = &handle.package_info().name;
+        app_menu.append(&MenuItem::with_id(
+            handle,
+            QUIT,
+            format!("Quit {name}"),
+            true,
+            Some("CmdOrCtrl+Q"),
+        )?)?;
+    }
+    Ok(menu)
 }
 
 /// Puts the window back where it was left, if that place is still on a screen.

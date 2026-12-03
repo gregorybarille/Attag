@@ -899,3 +899,49 @@ fn thumb_size_allows_only_the_known_sizes() {
     assert_eq!(cover::thumb_size(Some("100")), None);
     assert_eq!(cover::thumb_size(Some("x")), None);
 }
+
+#[test]
+fn a_huge_image_file_is_refused_before_it_is_read() {
+    let dir = TempDir::new();
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).unwrap();
+    std::fs::copy(common::fixtures().join("sample.mp3"), music.join("a.mp3")).unwrap();
+    let (session, tracks) = import_dir(&music);
+    // Sparse: 3 GB on paper, nothing on disk. Reading it whole would take 3 GB of memory.
+    let file = dir.path().join("huge.jpg");
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(3 << 30)
+        .unwrap();
+    let results = write(
+        &session,
+        &[CoverItem {
+            ids: vec![tracks[0].id],
+            source: Source::File { path: file },
+        }],
+        &dir.path().join("cache"),
+        false,
+    );
+    let err = results[0].error.as_ref().expect("refused");
+    assert!(err.message.contains("too large"), "{}", err.message);
+}
+
+#[test]
+fn pruning_deletes_only_files_older_than_the_limit() {
+    let dir = TempDir::new();
+    let old = dir.path().join("old");
+    let new = dir.path().join("new");
+    std::fs::write(&old, b"x").unwrap();
+    std::fs::write(&new, b"x").unwrap();
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    cover::prune(dir.path(), std::time::Duration::from_secs(30 * 24 * 3600));
+    assert!(!old.exists() && new.exists());
+    // A missing folder is not an error.
+    cover::prune(&dir.path().join("none"), std::time::Duration::from_secs(1));
+}
