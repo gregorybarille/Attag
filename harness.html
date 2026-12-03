@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="UTF-8" /><title>Attag harness</title></head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      // TEMPORARY test harness: real UI, mocked Tauri IPC. Not part of the app.
+      import { mockIPC, mockWindows, mockConvertFileSrc } from "@tauri-apps/api/mocks";
+      mockWindows("main");
+      const fmts = ["Mp3", "Flac", "M4a", "Ogg", "Opus", "Wav", "Aiff"];
+      const artists = ["Björk", "Radiohead", "Massive Attack", "Portishead", "Aphex Twin", "Boards of Canada"];
+      const albums = ["Homogenic", "OK Computer", "Mezzanine", "Dummy", "Selected Ambient Works", "Geogaddi"];
+      const titles = ["Jóga", "Paranoid Android", "Teardrop", "Glory Box", "Xtal", "Music Is Math", "Hunter", "Airbag", "Angel", "Roads"];
+      let id = 0;
+      function mk(i) {
+        const a = i % 6;
+        return { id: ++id, path: `/Music/${artists[a]}/${albums[a]}/${String(i % 12 + 1).padStart(2, "0")} ${titles[i % 10]}.flac`,
+          file_name: `${String(i % 12 + 1).padStart(2, "0")} ${titles[i % 10]}.flac`, folder: `/Music/${artists[a]}/${albums[a]}`,
+          format: fmts[i % 7], tag_type: "ID3v2", other_tags: i % 9 === 0 ? ["ID3v1"] : [], track_no: i % 12 + 1, track_total: 12,
+          disc_no: 1, disc_total: 1, title: i === 2 ? "Spaced title  " : `${titles[i % 10]}${i > 9 ? " " + i : ""}`, artists: i % 5 === 0 ? [artists[a], "Guest"] : [artists[a]],
+          album_artist: null, album: albums[a], date: String(1994 + a), genres: ["Electronic"], has_cover: a !== 5 && i % 4 !== 0, cover_hash: a !== 5 && i % 4 !== 0 ? (0xa0 + a).toString(16) : null, front_cover: a !== 5 && i % 4 !== 0,
+          duration_ms: 180000 + i * 37 % 120000, bitrate_kbps: 320, sample_rate_hz: 44100, size_bytes: 1e7, modified_ms: 0 };
+      }
+      window.__byId = new Map(); window.__ops = [];
+      window.__N = Number(new URLSearchParams(location.search).get("n") ?? 10000);
+      mockIPC(async (cmd, args) => {
+        if (cmd === "settings_load") { const v = localStorage.getItem("attag-settings"); return v ? JSON.parse(v) : null; }
+        if (cmd === "settings_save") { localStorage.setItem("attag-settings", JSON.stringify(args.settings)); window.__saves = (window.__saves ?? 0) + 1; return null; }
+        if (cmd === "plugin:dialog|open") { window.__dialogArgs = args; return ["/Music/Albums"]; }
+        if (cmd === "import_paths") {
+          const ch = args.onEvent, N = window.__N;
+          ch.onmessage({ kind: "started", total: N });
+          for (let done = 0; done < N; ) {
+            const n = Math.min(256, N - done); const tracks = [];
+            for (let k = 0; k < n; k++) { const t = mk(done + k); window.__byId.set(t.id, t); tracks.push(t); }
+            done += n;
+            ch.onmessage({ kind: "batch", tracks, errors: done === N ? [{ path: "/Music/broken.mp3", reason: "Mpeg: File contains no MPEG frames" }] : [], done });
+            await new Promise((r) => setTimeout(r, 4));
+          }
+          ch.onmessage({ kind: "finished", summary: { imported: N, failed: 1, cancelled: false } });
+          return { imported: N, failed: 1, cancelled: false };
+        }
+        if (cmd === "plugin:dialog|message") { window.__lastDialog = args; return window.__dialogReply ?? "Cancel"; }
+        if (cmd === "save_tags") {
+          const ch = args.onEvent, results = [], prev = [];
+          for (const it of args.items) {
+            const t = window.__byId.get(it.id);
+            if ((window.__failIds ?? []).includes(it.id)) { results.push({ id: it.id, track: null, error: { kind: "ChangedOnDisk", message: "The file changed on disk since it was read. Reload it first." } }); continue; }
+            prev.push({ ...t });
+            const n = { ...t, modified_ms: t.modified_ms + 1 };
+            for (const e of it.edits) n[e.field] = e.value;
+            window.__byId.set(it.id, n);
+            results.push({ id: it.id, track: n, error: null });
+          }
+          ch.onmessage({ kind: "started", total: args.items.length });
+          for (let i = 0; i < results.length; i += 64) ch.onmessage({ kind: "batch", results: results.slice(i, i + 64), done: Math.min(i + 64, results.length) });
+          const ok = results.filter((r) => r.track).length;
+          if (ok) window.__ops.push({ id: window.__ops.length + 1, label: `Save tags (${ok} ${ok === 1 ? "file" : "files"})`, files: ok, time_ms: Date.now(), prev });
+          const summary = { succeeded: ok, failed: results.length - ok, cancelled: false };
+          ch.onmessage({ kind: "finished", summary });
+          return summary;
+        }
+        if (cmd === "history_list") return window.__ops.map(({ prev, ...o }) => o).reverse();
+        if (cmd === "undo_operation") {
+          const op = window.__ops.pop(), ch = args.onEvent;
+          const results = op.prev.map((t) => { window.__byId.set(t.id, t); return { id: t.id, track: t, error: null }; });
+          ch.onmessage({ kind: "started", total: results.length });
+          ch.onmessage({ kind: "batch", results, done: results.length });
+          const summary = { succeeded: results.length, failed: 0, cancelled: false };
+          ch.onmessage({ kind: "finished", summary });
+          return summary;
+        }
+        if (cmd === "rename_preview") {
+          // Mock of Rust's preview: literal replace/remove on the name stem or title, with Rust's response shape.
+          window.__previewCalls = (window.__previewCalls ?? 0) + 1;
+          await new Promise((r) => setTimeout(r, 30));
+          const { rule, ids } = args;
+          const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const re = rule.find ? new RegExp(rule.mode.includes("text") || !rule.regex ? esc(rule.find) : rule.find, rule.case_sensitive ? "g" : "gi") : null;
+          let changed = 0, unchanged = 0, conflicts = 0;
+          const rows = ids.map((id) => {
+            const t = window.__byId.get(id);
+            const old = rule.target === "file_name" ? t.file_name : (t[rule.target] ?? "");
+            const dot = rule.target === "file_name" ? old.lastIndexOf(".") : -1;
+            const stem = dot > 0 ? old.slice(0, dot) : old, ext = dot > 0 ? old.slice(dot) : "";
+            let n = re ? stem.replace(re, rule.mode === "remove_match" ? "" : rule.replace) : stem;
+            if (rule.trim) n = n.trim();
+            const nw = n + ext, cs = [];
+            if (nw !== old && nw.includes("/")) cs.push({ kind: "Separator", message: "The name contains / or a NUL character." });
+            nw === old ? unchanged++ : changed++; if (cs.length) conflicts++;
+            return { id, old, new: nw, conflicts: cs, warnings: nw.startsWith(".") ? [{ kind: "Hidden", message: "The name starts with a dot, which hides the file." }] : [] };
+          });
+          return JSON.parse(JSON.stringify({ rows, changed, unchanged, conflicts, error: rule.find === "(" ? { field: "find", message: "Parsing error: unclosed group" } : null }));
+        }
+        if (cmd === "rename_apply") {
+          window.__applied = args;
+          if (window.__refuseApply) throw { kind: "Conflicts", message: "The rename has conflicts or an invalid rule. Check the preview." };
+          const ch = args.onEvent, results = [];
+          const p = await (async () => { const r = args.rule; return window.__lastPreviewFor?.(r); })();
+          for (const id of args.ids) {
+            const t = window.__byId.get(id);
+            const n = t.file_name.replace(new RegExp(args.rule.find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), args.rule.mode === "remove_match" ? "" : args.rule.replace);
+            if (n === t.file_name) continue;
+            const nt = { ...t, file_name: n, path: t.folder + "/" + n };
+            window.__byId.set(id, nt); results.push({ id, track: nt, error: null });
+          }
+          ch.onmessage({ kind: "started", total: results.length });
+          for (let i = 0; i < results.length; i += 64) ch.onmessage({ kind: "batch", results: results.slice(i, i + 64), done: Math.min(i + 64, results.length) });
+          window.__ops.push({ id: window.__ops.length + 1, label: `Apply rename (${results.length} files)`, files: results.length, time_ms: Date.now(), prev: [] });
+          const summary = { succeeded: results.length, failed: 0, cancelled: false };
+          ch.onmessage({ kind: "finished", summary });
+          return summary;
+        }
+        if (cmd === "cover_info") return { width: 600, height: 600, format: "JPEG", bytes: 123456 };
+        if (cmd === "cover_search_cancel") { window.__searchCancelled = true; return null; }
+        if (cmd === "cover_search" && window.__searchBusy) throw { kind: "Busy", message: "Another task is running. Wait for it to finish." };
+        if (cmd === "cover_search") {
+          window.__searchArgs = args; const ch = args.onEvent; const groups = []; const idx = new Map(); const skipped = [];
+          for (const id of args.ids) { const t = window.__byId.get(id); if (!t.album) { skipped.push(id); continue; }
+            const k = (t.album_artist ?? t.artists[0] ?? "") + "|" + t.album; if (!idx.has(k)) { idx.set(k, groups.length); groups.push({ artist: t.album_artist ?? t.artists[0] ?? "", album: t.album, ids: [], current: null }); }
+            const g = groups[idx.get(k)]; g.ids.push(id); if (!g.current && t.front_cover) g.current = [id, t.cover_hash]; }
+          ch.onmessage({ kind: "groups", groups, skipped });
+          for (let i = 0; i < groups.length; i++) {
+            ch.onmessage({ kind: "searching", group: i }); await new Promise((r) => setTimeout(r, 30));
+            if (i === 3) ch.onmessage({ kind: "failed", group: i, message: "MusicBrainz: cannot connect (offline?)" });
+            else ch.onmessage({ kind: "found", group: i, candidates: i === 4 ? [] : [{ key: `c${i}a`, source: "MusicBrainz", width: 1200, height: 1200, format: "JPEG", bytes: 345678 }, { key: `c${i}b`, source: "MusicBrainz", width: 500, height: 500, format: "JPEG", bytes: 80000 }] });
+          }
+          const summary = { groups: groups.length, found: groups.length - 2, failed: 1, cancelled: false, requests: window.__searched ? 0 : groups.length * 3 };
+          window.__searched = true;
+          ch.onmessage({ kind: "finished", summary }); return summary;
+        }
+        if (cmd === "cover_write") {
+          window.__coverWrite = args; const ch = args.onEvent; const ids = args.items.flatMap((i) => i.ids.map((id) => [id, i.source.kind]));
+          const results = ids.map(([id, kind]) => { const t = { ...window.__byId.get(id), has_cover: kind !== "remove", front_cover: kind !== "remove", cover_hash: kind === "remove" ? null : "ff" }; window.__byId.set(id, t); return { id, track: t, error: null }; });
+          ch.onmessage({ kind: "started", total: results.length });
+          ch.onmessage({ kind: "batch", results, done: results.length });
+          window.__ops.push({ id: window.__ops.length + 1, label: `Set cover (${results.length} files)`, files: results.length, time_ms: Date.now(), prev: [], kind: "save" });
+          const summary = { succeeded: results.length, failed: 0, cancelled: false };
+          ch.onmessage({ kind: "finished", summary }); return summary;
+        }
+        if (cmd === "reload_tracks") { window.__failIds = []; return args.ids.map((id) => ({ id, track: window.__byId.get(id), error: null })); }
+        return null;
+      }, { shouldMockEvents: true });
+      window.__TAURI_INTERNALS__.convertFileSrc = (p, proto) => `http://${proto}.localhost/${encodeURIComponent(p)}`;
+      await import("/src/main.tsx");
+    </script>
+  </body>
+</html>
