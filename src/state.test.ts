@@ -28,7 +28,7 @@ let settingsFile: unknown = null;
 const failCmds = new Set<string>();
 let historyList: unknown[] = [];
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: async () => null, confirm: async () => confirmAnswer }));
-globalThis.requestAnimationFrame = ((f: FrameRequestCallback) => setTimeout(() => f(0), 0)) as typeof requestAnimationFrame;
+globalThis.requestAnimationFrame = ((f: FrameRequestCallback) => setTimeout(() => f(0), 0)) as unknown as typeof requestAnimationFrame;
 globalThis.cancelAnimationFrame = ((id: number) => clearTimeout(id)) as typeof cancelAnimationFrame;
 
 const { createAppState } = await import("./state");

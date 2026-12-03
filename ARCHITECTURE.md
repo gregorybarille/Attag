@@ -613,3 +613,16 @@ window (`onCloseRequested`).
   settings parsing (every invalid value falls back on its own), presets,
   quick filter predicates, and a save-restart-restore cycle through the app
   state with mocked IPC.
+- Component tests (`src/*.test.tsx`, first line `// @vitest-environment
+  happy-dom`) render the whole `<App>` into happy-dom with the Tauri modules
+  mocked (`vi.mock`), load tracks through the real Open files button and
+  drive the UI with DOM events: the rename preview in the Title cells, unsaved
+  edits sent with previews (and none re-requested for edits outside the
+  scope), the file-name quick fill, the batch panel and the Other tags
+  indicator. In test mode `vite.config.ts` points `solid-js` and
+  `@solidjs/web` at their browser builds. Two things to know when writing
+  one: Solid 2 applies an update only after a flush, so wait (`settle()`)
+  between events the browser would deliver separately (a click then a
+  Shift-click, typing then Enter); and the file patches happy-dom 21's
+  `textContent` setter, which drops the number 0. happy-dom does no layout,
+  so hover zoom, layering and contrast are not covered.
