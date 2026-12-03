@@ -199,11 +199,6 @@ pub fn cancel_task(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub fn remove_tracks(ids: Vec<TrackId>, state: State<'_, AppState>) {
-    lock(&state.session).remove(&ids);
-}
-
-#[tauri::command]
 pub fn clear_tracks(state: State<'_, AppState>) {
     lock(&state.session).clear();
 }

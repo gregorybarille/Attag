@@ -6,7 +6,6 @@ const paths = {
   search: "m21 21-4.34-4.34 M11 3a8 8 0 1 0 0 16a8 8 0 1 0 0-16",
   columns: "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z M9 3v18 M15 3v18",
   listX: "M11 12H3 M16 6H3 M16 18H3 M19 10l-4 4 M15 10l4 4",
-  listMinus: "M11 12H3 M16 6H3 M16 18H3 M21 12h-6",
   x: "M18 6 6 18 M6 6l12 12",
   alert: "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3 M12 9v4 M12 17h.01",
   image: "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z M9 7a2 2 0 1 0 0 4a2 2 0 1 0 0-4 M21 15l-3.09-3.09a2 2 0 0 0-2.82 0L6 21",
@@ -27,6 +26,8 @@ const paths = {
   chevronUp: "m18 15-6-6-6 6",
   chevronDown: "m6 9 6 6 6-6",
   filter: "M22 3H2l8 9.46V19l4 2v-8.54L22 3z",
+  ellipsis: "M12 11a1 1 0 1 0 0 2a1 1 0 1 0 0-2 M19 11a1 1 0 1 0 0 2a1 1 0 1 0 0-2 M5 11a1 1 0 1 0 0 2a1 1 0 1 0 0-2",
+  help: "M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20 M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3 M12 17h.01",
 } as const;
 
 export type IconName = keyof typeof paths;

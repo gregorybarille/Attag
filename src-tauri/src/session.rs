@@ -75,14 +75,6 @@ impl Session {
         self.next_id
     }
 
-    pub fn remove(&mut self, ids: &[TrackId]) {
-        for id in ids {
-            if let Some(r) = self.files.remove(id) {
-                self.paths.remove(&r.path);
-            }
-        }
-    }
-
     pub fn get(&self, id: TrackId) -> Option<&FileRecord> {
         self.files.get(&id)
     }

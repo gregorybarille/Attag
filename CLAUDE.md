@@ -50,8 +50,15 @@ Run the `verify` skill before saying any task is done.
 - Commits use the owner's git identity only. Never take credit: no
   `Co-Authored-By`, "Generated with" or other AI attribution lines in commit
   messages or PR descriptions.
-- UI: flat, polished design. The visual reference is the owner's `ssix` repo
-  (`../ssix`, github.com/gregorybarille/ssix).
+- UI: flat, polished design, always. Surfaces, rows, buttons and panels are
+  flat: no gradients, no shadows, separation by 1 px borders and background
+  tints. Only floating layers (menus, tooltips, dialogs, the cover zoom) get
+  a soft shadow, as in the reference. The visual reference is the owner's
+  `ssix` repo (`../ssix`, github.com/gregorybarille/ssix).
+- Buttons: icon and text for every app action; icon only for well-known
+  symbols (undo, redo, ⋯, settings, help, close), always with an
+  `aria-label`. One primary (filled) button per bar. Give a button a
+  `data-tip` (not `title`) for its tooltip; `Tooltip.tsx` shows it quickly.
 
 ## End of iteration
 

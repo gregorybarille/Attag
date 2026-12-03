@@ -84,7 +84,6 @@ pub fn run() {
             commands::undo_operation,
             commands::history_list,
             commands::reload_tracks,
-            commands::remove_tracks,
             commands::clear_tracks,
             commands::rename_preview,
             commands::rename_apply,

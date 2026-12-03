@@ -203,6 +203,36 @@ describe("editing", () => {
     expect(app.unsaved()).toBe(0);
   });
 
+  it("a saved row counts one write, a failed one none, and an undo takes the write back", async () => {
+    const app = await withRows(2);
+    app.edit([1, 2], { title: "T" });
+    flush();
+    const saving = app.save(false);
+    channel!({
+      kind: "batch",
+      results: [
+        { id: 1, track: { ...track(1), title: "T" }, error: null },
+        { id: 2, track: null, error: { kind: "Write", message: "read-only" } },
+      ],
+      done: 2,
+    });
+    channel!({ kind: "finished", summary: { succeeded: 1, failed: 1, cancelled: false } });
+    reply!.resolve({ succeeded: 1, failed: 1, cancelled: false });
+    await saving;
+    await tick();
+    expect(app.writes[1]).toBe(1);
+    expect(app.writes[2]).toBeUndefined();
+    historyList = [{ id: 3, label: "Save (1 file)", files: 1, time_ms: 0, kind: "save" }];
+    await app.refreshHistory();
+    const undoing = app.undoOperation(3);
+    channel!({ kind: "batch", results: [{ id: 1, track: track(1), error: null }], done: 1 });
+    channel!({ kind: "finished", summary: { succeeded: 1, failed: 0, cancelled: false } });
+    reply!.resolve({ succeeded: 1, failed: 0, cancelled: false });
+    await undoing;
+    await tick();
+    expect(app.writes[1]).toBeUndefined();
+  });
+
   it("save sends only pending fields, clears saved rows and keeps failed ones marked", async () => {
     const app = await withRows(2);
     app.edit([1, 2], { title: "T" });
@@ -285,11 +315,9 @@ describe("while a save runs", () => {
     app.redo();
     app.revertSelected();
     app.edit([2], { title: "C" });
-    await app.removeSelected();
     flush();
     expect(app.pending[1]).toEqual({ title: "A" });
     expect(app.pending[2]).toBeUndefined();
-    expect(calls.map((c) => c.cmd)).not.toContain("remove_tracks");
     channel!({ kind: "finished", summary: { succeeded: 0, failed: 0, cancelled: true } });
     reply!.resolve({ succeeded: 0, failed: 0, cancelled: true });
     await saving;
@@ -509,19 +537,13 @@ describe("final review", () => {
     expect(app.unsaved()).toBeGreaterThanOrEqual(0);
   }, 10000);
 
-  it("a failing remove or clear says so and keeps the rows", async () => {
+  it("a failing clear says so and keeps the rows", async () => {
     const app = await withRows(3);
-    app.click(0, { toggle: false, range: false });
-    await tick();
-    failCmds.add("remove_tracks");
-    await app.removeSelected();
-    await tick();
-    expect(app.tracks()).toHaveLength(3);
-    expect(app.message()).toMatch(/Another task is running/);
     failCmds.add("clear_tracks");
     await app.clearList();
     await tick();
     expect(app.tracks()).toHaveLength(3);
+    expect(app.message()).toMatch(/Another task is running/);
   });
 
   it("Enter on a cursor row the filter hides opens no editor", async () => {
@@ -535,14 +557,12 @@ describe("final review", () => {
     expect(app.editing()).toBeNull();
   });
 
-  it("removing the cursor row clears the cursor", async () => {
+  it("clearing the list clears the cursor", async () => {
     const app = await withRows(3);
     app.click(1, { toggle: false, range: false });
     await tick();
-    confirmAnswer = true;
-    await app.removeSelected();
+    await app.clearList();
     await tick();
-    confirmAnswer = false;
     expect(app.cursor()).toBeNull();
     app.startEdit();
     await tick();

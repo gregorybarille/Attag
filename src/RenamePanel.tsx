@@ -328,7 +328,7 @@ export function RenamePanel() {
                 type="button"
                 class={btn.outline}
                 onClick={() => fillFrom("title")}
-                title="Set the track number from the number each title starts with, such as [#29 - …] or 01 - …"
+                data-tip="Set the track number from the number each title starts with, such as [#29 - …] or 01 - …"
               >
                 Track number from title
               </button>
@@ -336,11 +336,11 @@ export function RenamePanel() {
                 type="button"
                 class={btn.outline}
                 onClick={() => fillFrom("file")}
-                title="Set the track number from the number each file name starts with, and the title from the rest: 01 - Intro.mp3 gives 1 and Intro"
+                data-tip="Set the track number from the number each file name starts with, and the title from the rest: 01 - Intro.mp3 gives 1 and Intro"
               >
                 Track number and title from file name
               </button>
-              <button type="button" class={btn.outline} onClick={cleanup} title="Fill in a rule that removes these phrases in ( ) or [ ]">
+              <button type="button" class={btn.outline} onClick={cleanup} data-tip="Fill in a rule that removes these phrases in ( ) or [ ]">
                 Remove bracketed junk
               </button>
               <button type="button" class="text-xs text-primary hover:underline" onClick={() => setEditPhrases((v) => !v)}>
@@ -385,7 +385,7 @@ export function RenamePanel() {
           <ul class="mx-5 mb-2 max-h-28 space-y-0.5 overflow-auto text-xs" aria-label="Conflicts">
             <For each={conflictRows().slice(0, 50)}>
               {(c) => (
-                <li class="truncate" title={`${c.old}: ${c.message}`}>
+                <li class="truncate" data-tip={`${c.old}: ${c.message}`}>
                   <span class="text-destructive">{c.message}</span> <span class="text-muted-foreground">· {c.old}</span>
                 </li>
               )}
@@ -473,7 +473,7 @@ function Presets(props: { current: () => PresetRule; onLoad: (r: PresetRule) => 
           type="button"
           class={btn.ghost}
           disabled={!chosen()}
-          title="Delete the chosen preset"
+          data-tip="Delete the chosen preset"
           onClick={async () => {
             const n = chosen();
             const ok = await confirm(`Delete the preset “${n}”?`, { title: "Delete preset", kind: "warning", okLabel: "Delete", cancelLabel: "Cancel" }).catch(() => false);

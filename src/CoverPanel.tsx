@@ -98,7 +98,7 @@ export function CoverPanel() {
         <Show
           when={searching()}
           fallback={
-            <button class={btn.ghost} disabled={app.selectedInView().length === 0} onClick={() => void search()} title="Search again for the selected files">
+            <button class={btn.ghost} disabled={app.selectedInView().length === 0} onClick={() => void search()} data-tip="Search again for the selected files">
               <Icon name="refresh" class="size-3.5" />
               Search again
             </button>
@@ -158,7 +158,7 @@ function GroupCard(props: {
   return (
     <li class="border-b px-5 py-3">
       <div class="flex items-baseline gap-2">
-        <span class="min-w-0 truncate font-medium" title={props.group.album}>{props.group.album}</span>
+        <span class="min-w-0 truncate font-medium" data-tip={props.group.album}>{props.group.album}</span>
         <span class="ml-auto shrink-0 text-xs text-muted-foreground">
           {props.group.artist || "Unknown artist"} · {props.group.ids.length} {props.group.ids.length === 1 ? "file" : "files"}
         </span>
@@ -181,7 +181,7 @@ function GroupCard(props: {
                   role="radio"
                   aria-checked={props.chosen === c.key ? "true" : "false"}
                   class={["w-24 rounded-md border p-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/60", props.chosen === c.key ? "border-primary bg-primary/10" : "hover:bg-accent"]}
-                  title={`${dims(c)} ${c.format}, ${formatBytes(c.bytes)}, from ${c.source}`}
+                  data-tip={`${dims(c)} ${c.format}, ${formatBytes(c.bytes)}, from ${c.source}`}
                   onClick={() => props.onChoose(c.key)}
                 >
                   <img src={coverUrl(`candthumb/${c.key}`)} alt="" class="aspect-square w-full rounded-sm bg-muted object-cover" draggable={false} />
@@ -221,7 +221,7 @@ function GroupCard(props: {
                         role="radio"
                         aria-checked={props.decision === d ? "true" : "false"}
                         class={["h-7 rounded px-3 text-xs font-medium", props.decision === d ? "bg-primary text-primary-foreground" : "hover:bg-accent"]}
-                        title={d === "replace" ? "Give every file of the album the new cover" : "Keep existing covers; only files without one get the new cover"}
+                        data-tip={d === "replace" ? "Give every file of the album the new cover" : "Keep existing covers; only files without one get the new cover"}
                         onClick={() => props.onDecide(d)}
                       >
                         {d === "replace" ? "Replace" : "Keep"}
@@ -279,11 +279,11 @@ export function CoverPreview(props: { id: TrackId }) {
           {(h) => <img src={coverUrl(`full/${props.id}/${h()}`)} alt="Cover" class="max-h-[70vh] max-w-[70vw] min-h-48 min-w-48 bg-muted object-contain" />}
         </Show>
         <figcaption class="flex items-center gap-3 border-t px-4 py-2.5 text-xs">
-          <span class="min-w-0 flex-1 truncate" title={track()?.path}>{track()?.file_name}</span>
+          <span class="min-w-0 flex-1 truncate" data-tip={track()?.path}>{track()?.file_name}</span>
           <span class="tabular-nums text-muted-foreground">
             {info() ? `${dims(info()!)} · ${info()!.format} · ${formatBytes(info()!.bytes)}` : "…"}
           </span>
-          <button class="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Close" title="Close (Esc)" onClick={() => app.setCoverPreview(null)}>
+          <button class="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Close" data-tip="Close (Esc)" onClick={() => app.setCoverPreview(null)}>
             <Icon name="x" />
           </button>
         </figcaption>
