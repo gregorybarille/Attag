@@ -263,6 +263,27 @@ describe("batch edit", () => {
   });
 });
 
+describe("batch edit shared values", () => {
+  it("show what the rows share, unsaved edits included, and follow edits and undo", async () => {
+    await load([{ ...track(1, "A"), album: "X" }, { ...track(2, "B"), album: "X" }]);
+    row(1).click();
+    await settle();
+    row(2).dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true }));
+    await settle();
+    const field = (label: string) => [...root.querySelectorAll("aside label")].find((l) => l.textContent?.startsWith(label))!.querySelector("input")!;
+    expect(field("Album").value).toBe("X");
+    expect(field("Title").placeholder).toBe("(multiple values)");
+    await editCell(1, "Album", "Y");
+    expect(field("Album").value).toBe("");
+    expect(field("Album").placeholder).toBe("(multiple values)");
+    await editCell(2, "Album", "Y");
+    expect(field("Album").value).toBe("Y");
+    button("Undo edit")!.click();
+    await settle();
+    expect(field("Album").placeholder).toBe("(multiple values)");
+  });
+});
+
 describe("other tags", () => {
   it("names the extra tag types and explains them", async () => {
     const t = { ...track(1, "A"), other_tags: ["ID3v1"] };
