@@ -627,6 +627,11 @@ window (`onCloseRequested`).
   emulation (Docker on Apple Silicon) Tauri's AppImage step cannot start the
   linuxdeploy tools, which are AppImages, so `packaging/linux/appimage.sh`
   extracts them and runs linuxdeploy on the AppDir Tauri prepared.
+- **Icon**: `src-tauri/icons/app-icon.svg` is the source (a tag with a
+  music note, flat, in the colours of the ssix icon, on Apple's grid: an
+  824 px rounded square on a 1024 px canvas). `npx tauri icon
+  src-tauri/icons/app-icon.svg` regenerates the PNG, `.icns` and `.ico`
+  files; its Android and iOS sets are not kept.
 - The bundle identifier `local.attag.app` makes Tauri warn that it ends in
   `.app`; it was the owner's choice and is kept.
 
