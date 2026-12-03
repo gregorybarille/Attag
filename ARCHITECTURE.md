@@ -56,8 +56,8 @@ tests/fixtures/                       One tagged file per format + corrupt.mp3
 | `reload_tracks` | `ids: number[]` | `FileResult[]` | Long task; re-reads files skipped as `ChangedOnDisk` |
 | `cancel_task` | — | — | Sets a flag checked before each walked entry and each file |
 | `remove_tracks` | `ids: number[]` | — | Forgets ids in the session; never touches files |
-| `rename_preview` | `rule: RenameRule`, `ids: number[]`, `seq: number` | `RenamePreview \| null` | Not a long task (runs beside them, reads only); `null` once a request with a higher `seq` arrived |
-| `rename_apply` | `rule: RenameRule`, `ids: number[]`, `expected: { [id]: newName }`, `onEvent: Channel<TaskEvent>` | `TaskSummary` | Long task; recomputes the preview, `Conflicts` if it has an error or a conflict; journals one "Apply rename" operation |
+| `rename_preview` | `rule: RenameRule`, `ids: number[]`, `edits: SaveItem[]`, `seq: number` | `RenamePreview \| null` | Not a long task (runs beside them, reads only); `null` once a request with a higher `seq` arrived |
+| `rename_apply` | `rule: RenameRule`, `ids: number[]`, `edits: SaveItem[]`, `expected: { [id]: newName }`, `onEvent: Channel<TaskEvent>` | `TaskSummary` | Long task; recomputes the preview, `Conflicts` if it has an error or a conflict; journals one "Apply rename" operation |
 | `cover_info` | `id` | `ImageInfo \| null` | Dimensions, format and byte size of the cover a row shows |
 | `cover_search` | `ids`, `maxDim`, `onEvent: Channel<SearchEvent>` | `SearchSummary` | Not a long task (writes nothing); one search at a time (`Busy`); the only command that uses the network |
 | `cover_search_cancel` | — | — | Checked between requests |
@@ -183,7 +183,7 @@ values that were sent, so an edit made meanwhile stays pending.
   front cover exists.
 - **Images never cross IPC** (SPEC 5.10). Rust serves them on the `cover:`
   scheme (`register_asynchronous_uri_scheme_protocol`): `thumb/<id>/<hash>`
-  (320 px JPEG, sharp at 2x up to the 160 px hover zoom), `full/<id>/<hash>`, `candthumb/<key>` (192 px) and
+  (48 px JPEG; `thumb/<id>/<hash>/192` and `/320` for larger rows, the hover zoom and the cover panel; any other size is refused), `full/<id>/<hash>`, `candthumb/<key>` (192 px) and
   `cand/<key>` for downloaded candidates. The frontend builds URLs with
   `convertFileSrc(path, "cover")` (`cover://localhost/...` on macOS,
   `http://cover.localhost/...` on Linux); the CSP's `img-src` allows both.
@@ -419,7 +419,7 @@ window (`onCloseRequested`).
 
 ## Table
 
-- Fixed row height, set by the Settings slider (22 to 96 px, default 26). The cover thumbnail is the row height minus 6 px and the cover column widens to fit it; hovering a thumbnail for 150 ms zooms it to about 160 px (CSS `scale`), and the row whose thumbnail is hovered rises above the other rows (not above the sticky header) so the zoom is not covered. The zoom grows downward near the header and upward near the bottom edge, so the scroll area does not clip it. `visibleRange()` computes `[start, end)` from
+- Fixed row height, set by the Settings slider (22 to 96 px, default 26). The cover thumbnail is the row height minus 6 px, served at the smallest size sharp at 2x (48 px at the default height, else 192 or 320 px), and the cover column widens to fit it; hovering a thumbnail for 150 ms zooms it to about 160 px (CSS `scale`; the 320 px picture is requested only while hovered and covers the small one once loaded), and the row whose thumbnail is hovered rises above the other rows (not above the sticky header) so the zoom is not covered. The zoom grows downward near the header and upward near the bottom edge, so the scroll area does not clip it. `visibleRange()` computes `[start, end)` from
   `scrollTop` and the viewport height (from a ResizeObserver), plus 8 rows of
   overscan. Rows are absolutely positioned with `translateY` inside a spacer
   of full height.
@@ -508,10 +508,13 @@ window (`onCloseRequested`).
   for Unicode normalization in name comparison, and `libc` 0.2 for
   `pathconf(_PC_CASE_SENSITIVE)`, `renamex_np` and `renameat2`. Both were
   already in the tree through Tauri. `fancy-regex` 0.20 is named in the spec.
-- **Power Rename reads the values on disk.** Rows with unsaved edits are
-  previewed and renamed from their saved tags (what Rust holds); the panel
-  says how many rows in scope have unsaved edits the rule does not see. On a
-  tag field, Apply replaces those rows' pending edit of that field.
+- **Power Rename reads the values the table shows (owner's decision,
+  2026-12-03, replacing "reads the values on disk").** The panel sends the
+  unsaved edits of the rows in scope with each preview and Apply
+  (`edits: SaveItem[]`); Rust applies them to its copy of each row's tags
+  before the rule runs (`Track::apply_edit`), so a rule on an edited title,
+  or a pattern using it, starts from the edited value. A change to those
+  edits requests a new preview.
 - **Rules see composed Unicode.** A changed name is written composed
   (NFC); an unchanged one keeps its bytes. So a rule cannot strip accents
   with `\p{M}` (in composed text there are no separate marks). Unicode

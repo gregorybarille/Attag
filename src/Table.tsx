@@ -296,8 +296,14 @@ export function Table() {
   };
 
   const zoom = () => Math.max(1.5, 160 / thumbPx());
+  // The smallest served size that is sharp at 2x: 48 px (the default row) or 192 px; 320 px only for the zoom.
+  const rowThumbSize = () => (thumbPx() * 2 <= 48 ? "" : thumbPx() * 2 <= 192 ? "/192" : "/320");
   const Thumb = (props: { id: number; hash: string }) => {
-    const url = () => coverUrl(`thumb/${props.id}/${props.hash}`);
+    const url = () => coverUrl(`thumb/${props.id}/${props.hash}${rowThumbSize()}`);
+    // The 320 px picture is requested only while the pointer is on the thumbnail.
+    const [hovered, setHovered] = createSignal(false);
+    let hoverTimer: ReturnType<typeof setTimeout> | undefined;
+    onSettled(() => () => clearTimeout(hoverTimer));
     return (
       <button
         // Hovering zooms the thumbnail to about 160 px; the row rises above its neighbours so they do not cover it.
@@ -310,6 +316,13 @@ export function Table() {
           const grow = (b.height * zoom() - b.height) / 2;
           e.currentTarget.style.transformOrigin =
             b.top - grow < s.top + HEADER_H ? "top left" : b.bottom + grow > s.bottom ? "bottom left" : "left";
+          // Same delay as the zoom, and not while scrolling, so sweeping the column requests no large pictures.
+          clearTimeout(hoverTimer);
+          hoverTimer = setTimeout(() => setHovered(!scrolling()), 150);
+        }}
+        onPointerLeave={() => {
+          clearTimeout(hoverTimer);
+          setHovered(false);
         }}
         aria-label="Show cover"
         title={`Show cover (${navigator.userAgent.includes("Mac") ? "⇧" : "Shift+"}Enter)`}
@@ -327,6 +340,10 @@ export function Table() {
           class="size-full object-cover"
           onLoad={(e) => void loaded.add(e.currentTarget.getAttribute("src") ?? "")}
         />
+        <Show when={hovered() && rowThumbSize() !== "/320"}>
+          {/* Covers the small picture once loaded; until then the small one shows through. */}
+          <img src={coverUrl(`thumb/${props.id}/${props.hash}/320`)} alt="" draggable={false} class="absolute inset-0 size-full object-cover" />
+        </Show>
       </button>
     );
   };

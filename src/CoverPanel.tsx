@@ -254,7 +254,7 @@ function Current(props: { id: TrackId; hash: string }) {
   });
   return (
     <figure class="w-24 text-[11px]">
-      <img src={coverUrl(`thumb/${props.id}/${props.hash}`)} alt="Current cover" class="aspect-square w-full rounded-sm bg-muted object-cover" />
+      <img src={coverUrl(`thumb/${props.id}/${props.hash}/192`)} alt="Current cover" class="aspect-square w-full rounded-sm bg-muted object-cover" />
       <figcaption class="mt-1 tabular-nums text-muted-foreground">Now: {info() ? dims(info()!) : "…"}</figcaption>
     </figure>
   );

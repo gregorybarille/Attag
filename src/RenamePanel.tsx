@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, useContext } from "s
 import { invoke } from "@tauri-apps/api/core";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { AppContext, errorMessage } from "./state";
-import type { CaseTransform, RenameMode, RenamePreview, RenameRule, RenameTarget, TrackId } from "./types";
+import type { CaseTransform, RenameMode, RenamePreview, RenameRule, RenameTarget, SaveItem, TrackId } from "./types";
 import { current, type Field, type Value } from "./lib/edits";
 import { TARGET_COLUMN, cleanupPattern, nextSeq, renameView, splitTrack, stem, tagResults } from "./lib/rename";
 import { PanelShell, btn } from "./ui";
@@ -23,6 +23,8 @@ const CASES: [CaseTransform, string][] = [
 interface Request {
   rule: RenameRule;
   ids: TrackId[];
+  /** The rows' unsaved edits: the rule reads the values the table shows. */
+  edits: SaveItem[];
 }
 const DEBOUNCE_MS = 150;
 
@@ -66,26 +68,28 @@ export function RenamePanel() {
     dedupe: dedupe(), portable_warnings: app.portableWarnings(),
   }));
 
+  // Compared by content: an edit to a row outside the scope, or a rule keystroke, neither rebuilds nor re-requests.
+  const scopeEdits = createMemo(() => app.editsOf(ids()), { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) });
   const request = createMemo<Request>(() => {
     refresh();
-    return { rule: rule(), ids: ids() };
+    return { rule: rule(), ids: ids(), edits: scopeEdits() };
   });
   // From a rule change until its preview arrives, the preview is stale and Apply waits.
   const stale = createMemo(() => latestPreview()?.request !== request());
 
   let latest = 0;
   /** Asks Rust for a preview; resolves to null if a newer request superseded it. */
-  async function fetchPreview(r: RenameRule, list: TrackId[]): Promise<RenamePreview | null> {
+  async function fetchPreview(r: RenameRule, list: TrackId[], edits: SaveItem[]): Promise<RenamePreview | null> {
     const seq = nextSeq();
     latest = seq;
-    const p = await invoke<RenamePreview | null>("rename_preview", { rule: r, ids: list, seq });
+    const p = await invoke<RenamePreview | null>("rename_preview", { rule: r, ids: list, edits, seq });
     return seq === latest ? p : null;
   }
   createEffect(
     () => request(),
     (req) => {
       const timer = setTimeout(() => {
-        fetchPreview(req.rule, req.ids).then(
+        fetchPreview(req.rule, req.ids, req.edits).then(
           (p) => {
             if (!p) return;
             setLatestPreview({ request: req, preview: p });
@@ -129,20 +133,6 @@ export function RenamePanel() {
   const conflicts = () => (preview()?.conflicts ?? 0) + (tags()?.errors.size ?? 0);
   const ruleError = (f: "find" | "mode") => (preview()?.error?.field === f ? preview()!.error!.message : "");
   const hasDuplicates = createMemo(() => !!preview()?.rows.some((r) => r.conflicts.some((c) => c.kind === "Duplicate")));
-  // Rules read the values on disk; say so when rows in scope have unsaved edits they would not see.
-  const unsavedInScope = createMemo(() => {
-    const f = tagField();
-    const usesTags = f !== null || mode() === "pattern";
-    if (!usesTags) return 0;
-    // Only rows with edits are read, so this does not track every row in scope.
-    const scope = new Set(ids());
-    let n = 0;
-    for (const key of Object.keys(app.pending)) {
-      const id = Number(key);
-      if (scope.has(id) && (!f || f in app.pending[id])) n++;
-    }
-    return n;
-  });
   const canApply = () => {
     const p = preview();
     return !!p && !stale() && !p.error && conflicts() === 0 && p.changed > 0 && !app.isBusy();
@@ -202,8 +192,7 @@ export function RenamePanel() {
   async function apply(e?: Event) {
     e?.preventDefault();
     if (!canApply()) return;
-    const r = rule();
-    const list = ids();
+    const { rule: r, ids: list, edits } = request();
     if (files()) {
       const n = preview()!.changed;
       const ok = await confirm(`Rename ${n} ${n === 1 ? "file" : "files"} on disk? You can undo this from History.`, {
@@ -215,12 +204,12 @@ export function RenamePanel() {
       if (!ok) return;
       const expected: Record<TrackId, string> = {};
       for (const row of preview()!.rows) if (row.new !== row.old) expected[row.id] = row.new;
-      await app.renameFiles(r, list, expected);
+      await app.renameFiles(r, list, edits, expected);
       setRefresh((n) => n + 1);
       return;
     }
-    // Recomputed in Rust from the rule and the ids, never from the preview on screen.
-    const p = await fetchPreview(r, list).catch((err) => void setFailure(errorMessage(err)));
+    // Recomputed in Rust from the rule, the ids and their edits, never from the preview on screen.
+    const p = await fetchPreview(r, list, edits).catch((err) => void setFailure(errorMessage(err)));
     const f = tagField();
     if (!p || p.error || !f) return;
     const res = tagResults(p.rows, f);
@@ -405,12 +394,6 @@ export function RenamePanel() {
               <li class="text-muted-foreground">and {conflictRows().length - 50} more</li>
             </Show>
           </ul>
-        </Show>
-        <Show when={unsavedInScope() > 0}>
-          <p class="mx-5 mb-2 rounded-md bg-warning/15 px-2.5 py-1.5 text-xs">
-            {unsavedInScope()} {unsavedInScope() === 1 ? "file has" : "files have"} unsaved edits the rule does not see: it uses the
-            values on disk{files() ? "" : " and replaces those edits"}.
-          </p>
         </Show>
         <Show when={hasDuplicates() && !dedupe()}>
           <p class="mx-5 mb-2 text-xs">

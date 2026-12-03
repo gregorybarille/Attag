@@ -890,3 +890,12 @@ fn a_cover_undo_with_its_stored_copy_gone_does_not_say_the_music_file_is_gone() 
     assert_eq!(errors.len(), 1);
     assert_ne!(errors[0].kind, "Missing", "{}", errors[0].message);
 }
+
+#[test]
+fn thumb_size_allows_only_the_known_sizes() {
+    assert_eq!(cover::thumb_size(None), Some(cover::ROW_THUMB));
+    assert_eq!(cover::thumb_size(Some("192")), Some(cover::TILE_THUMB));
+    assert_eq!(cover::thumb_size(Some("320")), Some(cover::ZOOM_THUMB));
+    assert_eq!(cover::thumb_size(Some("100")), None);
+    assert_eq!(cover::thumb_size(Some("x")), None);
+}

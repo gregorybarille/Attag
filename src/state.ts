@@ -425,6 +425,21 @@ export function createAppState() {
     setHistory((h) => forgetRows(h, ids));
   }
 
+  /** The pending edits of `ids` (every row with edits when null), as plain objects for a command. */
+  function editsOf(ids: readonly TrackId[] | null): SaveItem[] {
+    const only = ids ? new Set(ids) : null;
+    const items: SaveItem[] = [];
+    // Only rows with edits are read, so a caller tracking this does not track every row.
+    for (const key of Object.keys(pending)) {
+      const id = Number(key);
+      if (only && !only.has(id)) continue;
+      const edits = Object.entries(pending[id]).map(([field, value]) => ({ field, value }) as FieldEdit);
+      items.push({ id, edits });
+    }
+    // Plain copies: the values are store proxies.
+    return JSON.parse(JSON.stringify(items));
+  }
+
   /** Sets each row's own values, any number of fields per row, as one undo step. */
   function editRows(values: ReadonlyMap<TrackId, Partial<Record<Field, Value>>>) {
     if (writing) return;
@@ -571,6 +586,7 @@ export function createAppState() {
       editRows(new Map([...values].map(([id, v]) => [id, { [field]: v }])));
     },
     editRows,
+    editsOf,
     undo() {
       if (writing) return;
       const { history: h, step: s } = undoStep(history());
@@ -594,18 +610,9 @@ export function createAppState() {
 
     async save(onlySelected: boolean) {
       if (busy) return;
-      const only = onlySelected ? new Set(selectedInView()) : null;
-      const items: SaveItem[] = [];
-      for (const key of Object.keys(pending)) {
-        const id = Number(key);
-        if (only && !only.has(id)) continue;
-        const edits = Object.entries(pending[id]).map(([field, value]) => ({ field, value }) as FieldEdit);
-        items.push({ id, edits });
-      }
-      // Plain copies: the values are store proxies.
-      const plain: SaveItem[] = JSON.parse(JSON.stringify(items));
+      const plain = editsOf(onlySelected ? selectedInView() : null);
       const sent: Sent = new Map(plain.map((it) => [it.id, Object.fromEntries(it.edits.map((e) => [e.field, e.value]))]));
-      if (!items.length) return;
+      if (!plain.length) return;
       setEditing(null);
       writing = true;
       await runTask<TaskEvent, TaskSummary>(
@@ -642,14 +649,14 @@ export function createAppState() {
      * Apply rename: Rust recomputes the rule for `ids` and renames the files on disk.
      * `expected` holds the new names the preview showed; Rust refuses if its own differ.
      */
-    async renameFiles(rule: RenameRule, ids: TrackId[], expected: Record<TrackId, string>) {
+    async renameFiles(rule: RenameRule, ids: TrackId[], edits: SaveItem[], expected: Record<TrackId, string>) {
       if (busy) return;
       setEditing(null);
       writing = true;
       await runTask<TaskEvent, TaskSummary>(
         "Renaming",
         "rename_apply",
-        { rule, ids, expected },
+        { rule, ids, edits, expected },
         (e) => queueResults(e.results, null, true),
         (s, secs) => {
           const failed = s.failed ? `, ${s.failed} failed (see the marked rows)` : "";

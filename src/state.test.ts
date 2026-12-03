@@ -183,6 +183,15 @@ describe("editing", () => {
     expect(app.unsaved()).toBe(0);
   });
 
+  it("editsOf lists the pending edits of the given rows only, as plain objects", async () => {
+    const app = await withRows(3);
+    app.edit([1], { title: "A" });
+    app.edit([3], { genres: ["G"] });
+    flush();
+    expect(app.editsOf([1, 2])).toEqual([{ id: 1, edits: [{ field: "title", value: "A" }] }]);
+    expect(app.editsOf(null)).toHaveLength(2);
+  });
+
   it("editRows sets each row's own fields as one undo step", async () => {
     const app = await withRows(2);
     app.editRows(new Map([[1, { track_no: 1, title: "A" }], [2, { track_no: 2 }]]));
@@ -308,7 +317,7 @@ describe("rename results", () => {
     trim: false, collapse_spaces: false, case: "none", dedupe: false, portable_warnings: true,
   } as const;
   async function rename(app: Awaited<ReturnType<typeof withRows>>, result: object) {
-    const done = app.renameFiles(rule, [1, 2], { 1: "x.mp3" });
+    const done = app.renameFiles(rule, [1, 2], [{ id: 2, edits: [{ field: "title", value: "T" }] }], { 1: "x.mp3" });
     channel!({ kind: "batch", results: [result as never], done: 1 });
     channel!({ kind: "finished", summary: { succeeded: 0, failed: 0, cancelled: false } });
     reply!.resolve({ succeeded: 0, failed: 0, cancelled: false });
@@ -319,7 +328,7 @@ describe("rename results", () => {
     const app = await withRows(2);
     await rename(app, { id: 1, track: track(1), error: { kind: "Rename", message: "nope" } });
     expect(app.rowErrors[1]?.kind).toBe("Rename");
-    expect(calls.find((c) => c.cmd === "rename_apply")?.args).toMatchObject({ expected: { 1: "x.mp3" } });
+    expect(calls.find((c) => c.cmd === "rename_apply")?.args).toMatchObject({ edits: [{ id: 2, edits: [{ field: "title", value: "T" }] }], expected: { 1: "x.mp3" } });
     await rename(app, { id: 1, track: { ...track(1), file_name: "x.mp3" }, error: null });
     expect(app.rowErrors[1]).toBeUndefined();
     expect(app.byId().get(1)?.file_name).toBe("x.mp3");
