@@ -532,3 +532,37 @@ fn an_older_save_is_not_undone_over_an_outside_change() {
     );
     assert_eq!(read_track(p).unwrap().artists, ["EXTERNAL"]);
 }
+
+#[test]
+fn a_file_deleted_since_import_is_reported_as_missing() {
+    let dir = TempDir::new();
+    dir.copy("sample.mp3", "gone.mp3");
+    let (session, tracks) = import_dir(&dir);
+    std::fs::remove_file(dir.path().join("gone.mp3")).unwrap();
+    let mut events = Vec::new();
+    save::save(
+        &session,
+        &[title(&tracks[0], "x")],
+        false,
+        &AtomicBool::new(false),
+        &WriteLog::disabled(),
+        |e| events.push(e),
+    );
+    let err = results(&events)[0].error.clone().unwrap();
+    assert_eq!(err.kind, "Missing");
+    assert!(err.message.contains("moved or deleted"), "{}", err.message);
+}
+
+#[test]
+fn safe_mode_saves_a_file_with_the_longest_allowed_name() {
+    let dir = TempDir::new();
+    let name = format!("{}.mp3", "n".repeat(251));
+    let p = dir.copy("sample.mp3", &name);
+    attag_lib::write::save(&p, &[FieldEdit::Title(Some("x".into()))], true).unwrap();
+    assert_eq!(read_track(&p).unwrap().title.as_deref(), Some("x"));
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "temp file left"
+    );
+}

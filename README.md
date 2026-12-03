@@ -1,7 +1,7 @@
 # Attag
 
 A personal desktop app for batch-editing audio tags and file names.
-macOS (universal) and Linux x86_64. Tauri 2, Rust, Solid 2.
+macOS (Apple Silicon) and Linux x86_64. Tauri 2, Rust, Solid 2.
 
 Open files and folders and see their tags in a fast, sortable, filterable
 table with quick filters (no cover, missing tags, unsaved). Edit tags in the
@@ -46,23 +46,23 @@ The app is not signed or notarized.
 
 ### macOS
 
-Requirements: Xcode command line tools, Rust stable with both macOS targets,
-Node.js 22.12 or later.
+Apple Silicon Macs only (Intel Macs are not supported). Requirements: Xcode
+command line tools, Rust stable, Node.js 22.12 or later.
 
 ```sh
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm ci
-npm run tauri build -- --target universal-apple-darwin
+npm run tauri build -- --target aarch64-apple-darwin
 ```
 
-The universal app (Intel and Apple Silicon) is at
-`src-tauri/target/universal-apple-darwin/release/bundle/macos/Attag.app`, and
-a disk image at `.../bundle/dmg/Attag_<version>_universal.dmg`. Open the disk
+The app is at
+`src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Attag.app`, and a
+disk image at `.../bundle/dmg/Attag_<version>_aarch64.dmg`. Open the disk
 image and drag Attag to Applications.
 
 **Minimum: macOS 11 Big Sur with Safari 16.4 or later installed** (any macOS
-13.3 or later qualifies). The app uses the system WebKit, which Safari
-updates, and Tailwind CSS 4 needs Safari 16.4 features.
+13.3 or later qualifies; every Apple Silicon Mac can run it). The app uses the
+system WebKit, which Safari updates, and Tailwind CSS 4 needs Safari 16.4
+features.
 
 **Opening it on another Mac.** A downloaded app that is not notarized is
 blocked by Gatekeeper. Either:
@@ -75,9 +75,10 @@ blocked by Gatekeeper. Either:
 
 ### Linux (x86_64)
 
-One command builds the AppImage, `.deb` and `.rpm` in Docker on Ubuntu 22.04,
-the oldest supported release (the binary links against its glibc 2.35 and
-GTK, and runs on that release and newer ones):
+One command builds the AppImage, `.deb` and `.rpm` in Docker on Ubuntu 24.04.
+The binary needs its glibc (2.39) or newer, so it runs on the latest release
+of every distribution below; building on Ubuntu 26.04 (glibc 2.43) would shut
+out the current Debian and openSUSE:
 
 ```sh
 scripts/build-linux.sh        # packages land in dist-linux/
@@ -85,7 +86,7 @@ scripts/build-linux.sh        # packages land in dist-linux/
 
 It works on any Docker host with about 15 GB free; on Apple Silicon it runs
 under emulation and takes about ten minutes. To build natively on Ubuntu
-22.04 or later instead, install the Tauri prerequisites
+24.04 or later instead, install the Tauri prerequisites
 (`libwebkit2gtk-4.1-dev build-essential curl file libssl-dev libxdo-dev
 librsvg2-dev`), Rust and Node.js, then `npm ci && npm run tauri build`.
 
@@ -101,15 +102,13 @@ Install:
 The `.deb` and `.rpm` need the **WebKitGTK 4.1** runtime
 (`libwebkit2gtk-4.1-0` on Debian and Ubuntu, `webkit2gtk4.1` on Fedora,
 `libwebkit2gtk-4_1-0` on openSUSE), which the package manager installs. The
-releases that provide it with glibc 2.35 or later:
+supported releases (the latest of each; older ones with glibc 2.39 or later
+may work but are not tested):
 
-| Distribution | Releases |
+| Distribution | Release |
 |---|---|
-| Ubuntu | 22.04 LTS and later |
-| Debian | 12 (bookworm) and later |
-| Fedora | 36 and later |
-| openSUSE | Tumbleweed, Leap 16.0 and later |
+| Ubuntu | 26.04 LTS (24.04 LTS also works) |
+| Debian | 13 (trixie) |
+| Fedora | 45 |
+| openSUSE | Leap 16.0, Tumbleweed |
 | Arch and others | AppImage, or the distribution's `webkit2gtk-4.1` |
-
-Keep WebKitGTK updated: the styles need WebKitGTK 2.40 or later, which these
-releases ship through their security updates.

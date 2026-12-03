@@ -1,7 +1,8 @@
-# Builds the Linux packages (AppImage, .deb, .rpm) on Ubuntu 22.04, the oldest
-# supported release: the binary links against this system's glibc and GTK, so
-# it runs on this release and newer ones. Used by scripts/build-linux.sh.
-FROM ubuntu:22.04
+# Builds the Linux packages (AppImage, .deb, .rpm) on Ubuntu 24.04. The binary
+# needs this glibc (2.39) or newer: it runs on the latest release of Ubuntu
+# (26.04 LTS), Debian (13), Fedora and openSUSE Leap (16.0, glibc 2.40), which
+# a 26.04 build (glibc 2.43) would not. Used by scripts/build-linux.sh.
+FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \

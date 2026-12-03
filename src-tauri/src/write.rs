@@ -37,6 +37,10 @@ pub enum WriteError {
     Encode(#[from] FileEncodingError),
     #[error("Unsupported file type.")]
     Unsupported,
+    #[error("The file is no longer there: it was moved or deleted outside Attag.")]
+    Missing,
+    #[error("Part of the tag could not be read, so saving would lose it: {0}")]
+    Unreadable(String),
     #[error("Unreadable picture: {0}")]
     Picture(#[from] lofty::picture::error::PictureParseError),
 }
@@ -63,10 +67,26 @@ impl AnyFile {
     fn open(path: &Path) -> Result<Self, WriteError> {
         let ty = Probe::open(path)?.guess_file_type()?.file_type();
         let f = &mut File::open(path)?;
-        let o = ParseOptions::new();
+        // As stored: lofty's implicit conversions would rewrite fields nobody edited.
+        let o = ParseOptions::new().implicit_conversions(false);
         Ok(match ty.ok_or(WriteError::Unsupported)? {
             FileType::Mpeg => AnyFile::Mpeg(MpegFile::read_from(f, o)?),
-            FileType::Flac => AnyFile::Flac(FlacFile::read_from(f, o)?),
+            FileType::Flac => {
+                let file = FlacFile::read_from(f, o)?;
+                // lofty skips comment items it cannot read (bad UTF-8, no `=`) and the save
+                // would drop them: compare with the stored count and refuse instead.
+                // shortcut: Ogg and Opus are not counted (the comment packet spans pages), add it if such files turn up.
+                if let (Some(stored), Some(vc)) =
+                    (flac_comment_count(path)?, file.vorbis_comments())
+                    && stored as usize != vc.items().count() + vc.pictures().len()
+                {
+                    let kept = vc.items().count() + vc.pictures().len();
+                    return Err(WriteError::Unreadable(format!(
+                        "{kept} of {stored} comment items are readable"
+                    )));
+                }
+                AnyFile::Flac(file)
+            }
             FileType::Mp4 => AnyFile::Mp4(Mp4File::read_from(f, o)?),
             FileType::Vorbis => AnyFile::Vorbis(VorbisFile::read_from(f, o)?),
             FileType::Opus => AnyFile::Opus(OpusFile::read_from(f, o)?),
@@ -147,8 +167,14 @@ impl PrimaryTag {
     fn edit(self, edits: &[FieldEdit]) -> Self {
         let apply_all = |g: &mut Tag| edits.iter().for_each(|e| apply(g, e));
         match self {
-            PrimaryTag::Id3v2(t) => PrimaryTag::Id3v2(split_edit(t, apply_all)),
-            PrimaryTag::Ilst(t) => PrimaryTag::Ilst(split_edit(t, apply_all)),
+            PrimaryTag::Id3v2(t) => PrimaryTag::Id3v2(edit_id3(t, edits)),
+            PrimaryTag::Ilst(mut t) => {
+                if edits.iter().any(|e| matches!(e, FieldEdit::Genres(_))) {
+                    // A numeric genre would be read in place of the new one, or beside it.
+                    t.remove(&AtomIdent::Fourcc(*b"gnre")).for_each(drop);
+                }
+                PrimaryTag::Ilst(split_edit(t, apply_all))
+            }
             PrimaryTag::Vorbis(mut t) => {
                 edit_vorbis(&mut t, edits);
                 PrimaryTag::Vorbis(t)
@@ -220,6 +246,67 @@ enum Pictures {
     Id3v2(Vec<lofty::id3::v2::Frame<'static>>),
     Ilst(Vec<lofty::mp4::Atom<'static>>),
     Vorbis(Vec<(lofty::picture::Picture, lofty::picture::PictureInformation)>),
+}
+
+/// The number of items in a FLAC file's comment block as stored, or `None`
+/// when the file has no block or does not start with the FLAC marker.
+fn flac_comment_count(path: &Path) -> std::io::Result<Option<u32>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path)?;
+    let mut b = [0u8; 4];
+    f.read_exact(&mut b)?;
+    if &b != b"fLaC" {
+        return Ok(None);
+    }
+    loop {
+        f.read_exact(&mut b)?;
+        let len = u32::from_be_bytes([0, b[1], b[2], b[3]]);
+        if b[0] & 0x7f == 4 {
+            f.read_exact(&mut b)?;
+            f.seek(SeekFrom::Current(i64::from(u32::from_le_bytes(b))))?;
+            f.read_exact(&mut b)?;
+            return Ok(Some(u32::from_le_bytes(b)));
+        }
+        if b[0] & 0x80 != 0 {
+            return Ok(None);
+        }
+        f.seek(SeekFrom::Current(i64::from(len)))?;
+    }
+}
+
+/// ID3v2 frames that hold each field (v2.4 and v2.3 dates).
+fn id3_frames(edit: &FieldEdit) -> &'static [&'static str] {
+    match edit {
+        FieldEdit::Title(_) => &["TIT2"],
+        FieldEdit::Artists(_) => &["TPE1"],
+        FieldEdit::AlbumArtist(_) => &["TPE2"],
+        FieldEdit::Album(_) => &["TALB"],
+        FieldEdit::Date(_) => &["TDRC", "TYER", "TDAT", "TIME", "TRDA"],
+        FieldEdit::Genres(_) => &["TCON"],
+        FieldEdit::TrackNo(_) | FieldEdit::TrackTotal(_) => &["TRCK"],
+        FieldEdit::DiscNo(_) | FieldEdit::DiscTotal(_) => &["TPOS"],
+    }
+}
+
+/// Sends only the frames of the edited fields through split and merge, so
+/// every other frame keeps its value and text encoding as stored.
+fn edit_id3(mut tag: Id3v2Tag, edits: &[FieldEdit]) -> Id3v2Tag {
+    let touched = |id: &str| edits.iter().any(|e| id3_frames(e).contains(&id));
+    let mut part = Id3v2Tag::new();
+    for f in (&tag).into_iter().filter(|f| touched(f.id_str())) {
+        // A date edit replaces the whole date: old v2.3 TDAT/TIME frames must not survive it.
+        if !(id3_frames(&FieldEdit::Date(None)).contains(&f.id_str())
+            && edits.iter().any(|e| matches!(e, FieldEdit::Date(_))))
+        {
+            drop(part.insert(f.clone()));
+        }
+    }
+    tag.retain(|f| !touched(f.id_str()));
+    let part = split_edit(part, |g| edits.iter().for_each(|e| apply(g, e)));
+    for f in part {
+        drop(tag.insert(f));
+    }
+    tag
 }
 
 /// Vorbis keys per field. The first is written; all are cleared, since lofty reads each as the field.
@@ -317,7 +404,10 @@ fn apply(tag: &mut Tag, edit: &FieldEdit) {
 
 /// Fails with `ChangedOnDisk` unless the file's size and modified time match.
 pub fn check_unchanged(path: &Path, size: u64, modified_ms: u64) -> Result<(), WriteError> {
-    let meta = std::fs::metadata(path)?;
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => WriteError::Missing,
+        _ => e.into(),
+    })?;
     let mtime = crate::read::modified_ms(&meta);
     if meta.len() != size || mtime != modified_ms {
         return Err(WriteError::ChangedOnDisk);
@@ -335,11 +425,10 @@ fn write_file(
     if !safe {
         return f(path);
     }
-    let name = path.file_name().ok_or(WriteError::Unsupported)?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(".attag-tmp");
-    let tmp: PathBuf = path.with_file_name(tmp_name);
+    // A short name: `.<name>.tmp` would pass the 255-byte limit for long names.
+    static TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp: PathBuf = path.with_file_name(format!(".attag-tmp-{}-{n}", std::process::id()));
     if let Err(e) = std::fs::copy(path, &tmp) {
         // A copy that fails midway (disk full) leaves a partial file behind.
         let _ = std::fs::remove_file(&tmp);

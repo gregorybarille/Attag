@@ -86,22 +86,27 @@ Errors: commands return `AppError { kind, message }` with kind `Busy`,
 - `finished { summary }`, always last. The frontend ends an import on this
   event, not on the command's reply: Tauri fetches channel payloads over 8 KB
   in a second round trip, so the reply can overtake the last batches, while
-  channel messages keep their order. If `finished` has not come 3 s after the
-  reply (a lost message), the reply's summary is used.
+  channel messages keep their order. If no message at all has come for 3 s
+  after the reply (a lost `finished`), the reply's summary is used; every
+  message restarts that wait, so a busy webview never ends a task early.
 
 `TaskEvent` (save and undo) has the same shape: `started { total }`,
 `batch { results: FileResult[], done }` every 64 files, `finished { summary }`.
 A `FileResult` carries the row id and either the file read back after the
-write or an error.
+write or an error. The frontend applies result batches once per animation
+frame (like import batches). After a save, a saved row drops only the pending
+values that were sent, so an edit made meanwhile stays pending.
 
 ## Data flow: import
 
 1. The frontend gets paths from the dialog or from Tauri's native drag-drop
    event (`getCurrentWebview().onDragDropEvent`), and calls `import_paths`.
-2. `scan::collect` walks inputs with walkdir (`follow_links(false)`,
-   `follow_root_links(false)`), skips hidden entries (an explicitly opened
-   hidden folder is allowed) and unsupported extensions, and drops paths
-   already in the session or repeated in the input.
+2. `scan::collect` resolves each input to its real path (so `a/../a` and
+   `/tmp` vs `/private/tmp` give one row per file; hard links still give one
+   row per name), walks it with walkdir (`follow_links(false)`), skips hidden
+   entries (an explicitly opened hidden folder is allowed) and unsupported
+   extensions, and drops paths already in the session or repeated in the
+   input. A dropped symlink is not followed and is reported as an error.
 3. `import::run` reads chunks of 256 files with rayon. Each file goes through
    `read::read_track`: `Probe::open` + `guess_file_type` (content first,
    extension as fallback), then the primary tag for the format.
@@ -119,9 +124,20 @@ write or an error.
    The frontend sends each edited row's changed fields, nothing else.
 2. `save::save` checks each file's size and modified time against the
    session (`ChangedOnDisk` otherwise), then `write::save`:
-   - opens the file as its concrete lofty type (`MpegFile`, `FlacFile`, ...),
+   - opens the file as its concrete lofty type (`MpegFile`, `FlacFile`, ...)
+     with implicit conversions off, so fields nobody edited stay as stored
+     (lofty would otherwise turn `TRACKNUMBER=03` into `3`, split
+     `DISCNUMBER=1/2`, merge v2.3 dates or drop MP4 `gnre`). For FLAC the
+     stored comment count is compared with what lofty read: a tag with items
+     it skipped (bad UTF-8, no `=`) is refused rather than saved without them
+     (Ogg and Opus are not checked yet). Strict parsing is not used: it also
+     refuses files whose only fault is elsewhere (an odd picture block);
      takes the primary tag out as its concrete type (`Id3v2Tag`,
      `VorbisComments`, `Ilst`), or an empty one of the format's default type;
+   - ID3v2: only the frames of the edited fields (TIT2, TPE1, TPE2, TALB,
+     TCON, TRCK, TPOS, and TDRC/TYER/TDAT/TIME/TRDA for a date) go through
+     split and merge; every other frame keeps its value and text encoding.
+     MP4: a genre edit also removes `gnre`;
    - ID3v2 and MP4: `split_tag()` into a generic `Tag` plus a remainder
      holding everything the generic model cannot, edits only the changed keys
      on the generic part (`remove_key` then one item per value, so lists use
@@ -134,7 +150,7 @@ write or an error.
      replaced;
    - saves the whole concrete file, so other tags and FLAC picture blocks are
      written back as read. ID3v2.3 tags stay 2.3 (`WriteOptions::use_id3v23`).
-3. Safe mode writes to `.<name>.attag-tmp` in the same folder (a full copy),
+3. Safe mode writes to `.attag-tmp-<pid>-<n>` in the same folder (a full copy),
    `fsync`s it and renames it over the original; the temp file is removed on
    failure. In place is the default.
 4. Each written file is read back; its size and modified time go into the
@@ -172,7 +188,8 @@ write or an error.
   `convertFileSrc(path, "cover")` (`cover://localhost/...` on macOS,
   `http://cover.localhost/...` on Linux); the CSP's `img-src` allows both.
   The hash in the URL makes every response immutable
-  (`Cache-Control: max-age=31536000, immutable`).
+  (`Cache-Control: max-age=31536000, immutable`); a `thumb` request whose
+  hash no longer matches the file's picture gets a 404, never the new image.
 - **Thumbnails** are made on first request and cached in
   `<app cache>/thumbs/<hash>-<size>.jpg`, never at import. At most 4 image
   requests are decoded at once (a tokio semaphore). The table gives a
@@ -385,8 +402,10 @@ window (`onCloseRequested`).
   `scrollTop` and the viewport height (from a ResizeObserver), plus 8 rows of
   overscan. Rows are absolutely positioned with `translateY` inside a spacer
   of full height.
-- Rows render with `<For keyed={false}>`, so scrolling reuses DOM nodes and
-  only updates their text.
+- Rows render with `<For keyed={(t) => t.id}>`: an open cell editor stays
+  with its row while rows scroll or re-sort (with `keyed={false}` it moved to
+  another row's slot and lost the typed text). Rows that scroll out are
+  re-created (about 40 rows on screen; the scroll cost was not measured).
 - Column widths are CSS variables (`--w-<id>`) on the table root, set with
   `style.setProperty` during a pointer-event drag, so resizing never
   re-renders rows; the width is stored once the drag ends. No HTML5 drag and
@@ -502,13 +521,17 @@ window (`onCloseRequested`).
 
 ## Packaging
 
-- **macOS**: `npm run tauri build -- --target universal-apple-darwin` gives
-  a universal `.app` and `.dmg`; `bundle.macOS.minimumSystemVersion` is 11.0
-  (Tailwind 4 needs Safari 16.4's WebKit, available from Big Sur). Not
-  signed or notarized.
-- **Linux**: `scripts/build-linux.sh` builds in Docker on Ubuntu 22.04
-  (`packaging/linux/Dockerfile`), the oldest release with WebKitGTK 4.1 that
-  the app supports, so the binary needs glibc 2.35 or later. `.deb` and
+- **macOS**: `npm run tauri build -- --target aarch64-apple-darwin` gives
+  an Apple Silicon `.app` and `.dmg`; `bundle.macOS.minimumSystemVersion` is
+  11.0 (Tailwind 4 needs Safari 16.4's WebKit, available from Big Sur, the
+  first macOS for Apple Silicon). Not signed or notarized.
+- **Targets (owner's decision, 2026-12-03, changing SPEC 5.13)**: Apple
+  Silicon only, Intel Macs dropped; Linux targets the latest release of each
+  distribution. The Linux build runs on Ubuntu 24.04 (glibc 2.39), chosen
+  over 26.04 LTS (glibc 2.43) so the binary also runs on Debian 13 (2.41)
+  and openSUSE Leap 16.0 (2.40).
+- **Linux**: `scripts/build-linux.sh` builds in Docker on Ubuntu 24.04
+  (`packaging/linux/Dockerfile`), so the binary needs glibc 2.39 or later. `.deb` and
   `.rpm` depend on the system WebKitGTK 4.1; the AppImage bundles it. Under
   emulation (Docker on Apple Silicon) Tauri's AppImage step cannot start the
   linuxdeploy tools, which are AppImages, so `packaging/linux/appimage.sh`

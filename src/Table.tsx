@@ -67,7 +67,8 @@ export function Table() {
     }
     if (e.key === "F2" || e.key === "Enter") {
       e.preventDefault();
-      app.startEdit();
+      const i = app.startEdit();
+      if (i != null) scrollToIndex(i);
       return;
     }
     if (e.key === " ") {
@@ -386,11 +387,12 @@ export function Table() {
           </Show>
         </div>
         <div class="relative" style={{ height: `${app.view().length * rowH()}px` }}>
-          <For each={rows()} keyed={false}>
+          {/* Keyed by track id: an open cell editor stays with its row when rows scroll or re-sort. */}
+          <For each={rows()} keyed={(t) => t.id}>
             {(t, i) => (
               <div
                 role="row"
-                aria-rowindex={range().start + i + 2}
+                aria-rowindex={range().start + i() + 2}
                 aria-selected={app.selection().ids.has(t().id) ? "true" : "false"}
                 title={app.rowErrors[t().id]?.message}
                 class={[
@@ -404,8 +406,8 @@ export function Table() {
                       ? "shadow-[inset_3px_0_0_var(--color-destructive)]"
                       : { "shadow-[inset_3px_0_0_var(--color-warning)]": !!app.pending[t().id] },
                 ]}
-                style={{ height: `${rowH()}px`, transform: `translateY(${(range().start + i) * rowH()}px)` }}
-                onClick={(e) => app.click(range().start + i, { toggle: e.metaKey || e.ctrlKey, range: e.shiftKey })}
+                style={{ height: `${rowH()}px`, transform: `translateY(${(range().start + i()) * rowH()}px)` }}
+                onClick={(e) => app.click(range().start + i(), { toggle: e.metaKey || e.ctrlKey, range: e.shiftKey })}
               >
                 <For each={app.columns()}>{(c) => <Cell column={c} track={t()} />}</For>
               </div>

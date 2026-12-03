@@ -7,7 +7,7 @@ import type {
 import { COLUMN_BY_ID, DEFAULT_VISIBLE, type Column, type ColumnId } from "./lib/columns";
 import { DEFAULT_SETTINGS, MAX_WIDTH, MIN_WIDTH, parseSettings, type Density, type Preset, type Settings, type Theme } from "./lib/settings";
 import {
-  applyChanges, countEdits, forgetRows, makeChanges, record, redoStep, revertChanges, undoStep,
+  applyChanges, forgetRows, sameValue, makeChanges, record, redoStep, revertChanges, undoStep,
   type Change, type Field, type History, type Pending, type Value,
 } from "./lib/edits";
 import { NO_QUICK_FILTERS, filterRows, quickFilter, type QuickFilters } from "./lib/filter";
@@ -38,10 +38,30 @@ async function streamed<E extends { kind: string }, S>(
 ): Promise<S> {
   let finish!: (s: S) => void;
   const finished = new Promise<S>((resolve) => (finish = resolve));
-  const channel = new Channel<E>((e) => (e.kind === "finished" ? finish((e as unknown as { summary: S }).summary) : onEvent(e)));
-  const reply = await invoke<S>(cmd, { ...args, onEvent: channel });
-  return Promise.race([finished, new Promise<S>((r) => setTimeout(() => r(reply), 3000))]);
+  let reply: S | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // After the reply, 3 s with no message at all ends the task; every message restarts the wait.
+  const wait = () => {
+    if (reply === undefined) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => finish(reply as S), 3000);
+  };
+  const channel = new Channel<E>((e) => {
+    if (e.kind === "finished") {
+      clearTimeout(timer);
+      finish((e as unknown as { summary: S }).summary);
+    } else {
+      onEvent(e);
+      wait();
+    }
+  });
+  reply = await invoke<S>(cmd, { ...args, onEvent: channel });
+  wait();
+  return finished;
 }
+
+/** Values a save sent, per row and field. */
+type Sent = Map<TrackId, Partial<Record<Field, Value>>>;
 
 export type Panel = "log" | "history" | "settings" | "rename" | "cover";
 
@@ -109,25 +129,60 @@ export function createAppState() {
     return sortRows(kept, sort());
   });
   // Actions apply to what the user can see: selected rows hidden by the filter are left alone.
-  const selectedInView = createMemo(() => {
-    const ids = selection().ids;
-    return ids.size ? view().filter((t) => ids.has(t.id)).map((t) => t.id) : [];
-  });
+  const selectedInView = createMemo(
+    () => {
+      const ids = selection().ids;
+      return ids.size ? view().filter((t) => ids.has(t.id)).map((t) => t.id) : [];
+    },
+    // A new view with the same selected rows (a sort, a save batch) changes nothing downstream.
+    { equals: (a, b) => a.length === b.length && a.every((x, i) => x === b[i]) },
+  );
   const byId = createMemo(() => new Map(tracks().map((t) => [t.id, t])));
-  const unsaved = createMemo(() => countEdits(pending));
+  // Kept as a running count: recounting every pending row on each edit costs ~20 ms at 10,000 edited rows.
+  const [unsaved, setUnsaved] = createSignal(0);
+  /** Applies one side of `changes` to pending and keeps the count exact (steps may be stale after a partial save). */
+  const applyCounted = (changes: readonly Change[], side: "before" | "after") => {
+    let n = 0;
+    setPending((d) => {
+      n = applyChanges(d, changes, side);
+    });
+    setUnsaved((u) => u + n);
+  };
   const changedOnDisk = createMemo(() =>
     Object.entries(rowErrors).filter(([, e]) => e.kind === "ChangedOnDisk").map(([id]) => Number(id)),
   );
   const failedRows = createMemo(() => Object.keys(rowErrors).length);
 
-  // Batches can arrive faster than frames; append at most once per frame.
+  // Batches can arrive faster than frames; apply them at most once per frame.
   let pendingTracks: Track[] = [];
+  let pendingResults: { results: FileResult[]; sent: Sent | null; keepErrors: boolean }[] = [];
   let frame = 0;
-  function flushPending() {
+  let lastFlush = 0;
+  /** `force` applies everything now; otherwise, with a sort active, rows are added at most every 300 ms (each add re-sorts the list). */
+  function flushPending(force = true) {
     frame = 0;
+    if (!force && pendingTracks.length && sort() && performance.now() - lastFlush < 300) {
+      frame = requestAnimationFrame(() => flushPending(false));
+      return;
+    }
+    lastFlush = performance.now();
     const tracksIn = pendingTracks;
     pendingTracks = [];
     if (tracksIn.length) setTracks((t) => t.concat(tracksIn));
+    const res = pendingResults;
+    pendingResults = [];
+    // Consecutive batches of one task share their settings: one apply per run (a frame can hold two tasks' batches).
+    for (let i = 0; i < res.length; ) {
+      let j = i + 1;
+      while (j < res.length && res[j].sent === res[i].sent && res[j].keepErrors === res[i].keepErrors) j++;
+      applyResults(res.slice(i, j).flatMap((r) => r.results), res[i].sent, res[i].keepErrors);
+      i = j;
+    }
+  }
+  /** Results of a save, undo, rename or cover write; applied once per frame. `sent` holds the values a save sent. */
+  function queueResults(results: FileResult[], sent: Sent | null, keepErrors = false) {
+    pendingResults.push({ results, sent, keepErrors });
+    if (!frame) frame = requestAnimationFrame(() => flushPending(false));
   }
 
   // The frontend starts empty, so Rust must too (a webview reload keeps the Rust session).
@@ -263,7 +318,7 @@ export function createAppState() {
       { paths },
       (e) => {
         pendingTracks.push(...e.tracks);
-        if (!frame) frame = requestAnimationFrame(flushPending);
+        if (!frame) frame = requestAnimationFrame(() => flushPending(false));
       },
       (s, secs) => {
         const failed = s.failed ? `, ${s.failed} failed` : "";
@@ -275,8 +330,10 @@ export function createAppState() {
   /**
    * Replaces rows that were written, re-read or renamed, and records per-row errors.
    * A rename re-reads nothing: it clears only an earlier rename error of its rows.
+   * After a save (`sent`), a saved row drops only the pending values that were sent:
+   * an edit made since (a result can arrive late) stays pending.
    */
-  function applyResults(results: FileResult[], saved: boolean, keepErrors = false) {
+  function applyResults(results: FileResult[], sent: Sent | null, keepErrors = false) {
     const updated = new Map<TrackId, Track>();
     for (const r of results) if (r.id && r.track) updated.set(r.id, r.track);
     if (updated.size) setTracks((ts) => ts.map((t) => updated.get(t.id) ?? t));
@@ -287,15 +344,30 @@ export function createAppState() {
         else if (!keepErrors || d[r.id]?.kind === "Rename") delete d[r.id];
       }
     });
-    if (saved) {
-      const ok = new Set(results.filter((r) => r.id && r.track && !r.error).map((r) => r.id));
-      if (!ok.size) return;
-      setPending((d) => {
-        for (const id of ok) delete d[id];
-      });
-      // The saved values are on disk now: older pending steps of these rows no longer apply.
-      setHistory((h) => forgetRows(h, ok));
+    if (!sent) return;
+    const drop = new Map<TrackId, Field[]>();
+    const cleared = new Set<TrackId>();
+    for (const r of results) {
+      const values = r.id && r.track && !r.error ? sent.get(r.id) : undefined;
+      const row = values && pending[r.id];
+      if (!row) continue;
+      const fields = (Object.keys(values) as Field[]).filter((f) => f in row && sameValue(row[f] as Value, values[f]));
+      if (!fields.length) continue;
+      drop.set(r.id, fields);
+      if (fields.length === Object.keys(row).length) cleared.add(r.id);
     }
+    if (!drop.size) return;
+    let n = 0;
+    for (const f of drop.values()) n += f.length;
+    setUnsaved((u) => u - n);
+    setPending((d) => {
+      for (const [id, fields] of drop) {
+        for (const f of fields) delete d[id][f];
+        if (cleared.has(id)) delete d[id];
+      }
+    });
+    // Those values are on disk now: older pending steps of rows left with no edits no longer apply.
+    if (cleared.size) setHistory((h) => forgetRows(h, cleared));
   }
 
   async function refreshHistory() {
@@ -304,7 +376,7 @@ export function createAppState() {
 
   function step(changes: Change[]) {
     if (!changes.length) return;
-    setPending((d) => applyChanges(d, changes, "after"));
+    applyCounted(changes, "after");
     setHistory((h) => record(h, changes));
   }
 
@@ -330,7 +402,7 @@ export function createAppState() {
       "Writing covers",
       "cover_write",
       { items, embed: { max_dim: coverMaxDim(), quality: coverQuality() }, safe: safeMode() },
-      (e) => applyResults(e.results, false),
+      (e) => queueResults(e.results, null),
       (s, secs) => {
         const failed = s.failed ? `, ${s.failed} failed (see the marked rows)` : "";
         return `${s.cancelled ? "Cancelled" : "Covers written"}: ${plural(s.succeeded, "file", "files")}${failed} in ${secs} s.`;
@@ -340,6 +412,9 @@ export function createAppState() {
   }
 
   function forget(ids: Set<TrackId>) {
+    let n = 0;
+    for (const id of ids) if (pending[id]) n += Object.keys(pending[id]).length;
+    setUnsaved((u) => u - n);
     setPending((d) => {
       for (const id of ids) delete d[id];
     });
@@ -442,13 +517,17 @@ export function createAppState() {
     // Editing ---------------------------------------------------------------
 
     /** Opens the cell editor; `column` defaults to the active or first editable column. */
-    startEdit(id: TrackId | null = cursor(), column: ColumnId | null = activeColumn()) {
-      if (id == null || writing) return;
+    /** Returns the row's index in the view (so the table can scroll to it), or null when nothing opened. */
+    startEdit(id: TrackId | null = cursor(), column: ColumnId | null = activeColumn()): number | null {
+      // A row the filter hides (or that was removed) is never edited out of sight.
+      const index = id == null ? -1 : view().findIndex((t) => t.id === id);
+      if (id == null || writing || index < 0) return null;
       const editable = columns().filter((c) => c.field);
       const col = editable.find((c) => c.id === column) ?? editable[0];
-      if (!col) return;
+      if (!col) return null;
       setActiveColumn(col.id);
       setEditing({ id, column: col.id });
+      return index;
     },
     /** Commits the editor and opens the next (or previous) editable cell, wrapping across rows. Returns its row index. */
     editNext(id: TrackId, column: ColumnId, back: boolean): number | null {
@@ -490,14 +569,14 @@ export function createAppState() {
       const { history: h, step: s } = undoStep(history());
       if (!s) return;
       setHistory(h);
-      setPending((d) => applyChanges(d, s, "before"));
+      applyCounted(s, "before");
     },
     redo() {
       if (writing) return;
       const { history: h, step: s } = redoStep(history());
       if (!s) return;
       setHistory(h);
-      setPending((d) => applyChanges(d, s, "after"));
+      applyCounted(s, "after");
     },
     revertSelected() {
       if (writing) return;
@@ -516,15 +595,17 @@ export function createAppState() {
         const edits = Object.entries(pending[id]).map(([field, value]) => ({ field, value }) as FieldEdit);
         items.push({ id, edits });
       }
+      // Plain copies: the values are store proxies.
+      const plain: SaveItem[] = JSON.parse(JSON.stringify(items));
+      const sent: Sent = new Map(plain.map((it) => [it.id, Object.fromEntries(it.edits.map((e) => [e.field, e.value]))]));
       if (!items.length) return;
       setEditing(null);
       writing = true;
       await runTask<TaskEvent, TaskSummary>(
         "Saving",
         "save_tags",
-        // Plain copies: the values are store proxies.
-        { items: JSON.parse(JSON.stringify(items)), safe: safeMode() },
-        (e) => applyResults(e.results, true),
+        { items: plain, safe: safeMode() },
+        (e) => queueResults(e.results, sent),
         (s, secs) => {
           const failed = s.failed ? `, ${s.failed} failed (see the marked rows)` : "";
           return `${s.cancelled ? "Save cancelled" : "Saved"}: ${plural(s.succeeded, "file", "files")}${failed} in ${secs} s.`;
@@ -542,7 +623,7 @@ export function createAppState() {
         "undo_operation",
         { id, safe: safeMode() },
         // Undoing a rename re-reads no tags, so it keeps the rows' other errors.
-        (e) => applyResults(e.results, false, rename),
+        (e) => queueResults(e.results, null, rename),
         (s, secs) => {
           const failed = s.failed ? `, ${s.failed} skipped (changed since, see the marked rows)` : "";
           return `Undone: ${plural(s.succeeded, "file", "files")} restored${failed} in ${secs} s.`;
@@ -562,7 +643,7 @@ export function createAppState() {
         "Renaming",
         "rename_apply",
         { rule, ids, expected },
-        (e) => applyResults(e.results, false, true),
+        (e) => queueResults(e.results, null, true),
         (s, secs) => {
           const failed = s.failed ? `, ${s.failed} failed (see the marked rows)` : "";
           return `Renamed: ${plural(s.succeeded, "file", "files")}${failed} in ${secs} s.`;
@@ -613,7 +694,7 @@ export function createAppState() {
       const ids = changedOnDisk();
       if (busy || !ids.length) return;
       try {
-        applyResults(await invoke<FileResult[]>("reload_tracks", { ids }), false);
+        applyResults(await invoke<FileResult[]>("reload_tracks", { ids }), null);
         setMessage(`Reloaded ${plural(ids.length, "file", "files")}. Their edits are still pending.`);
       } catch (e) {
         setMessage(errorMessage(e));
@@ -625,14 +706,26 @@ export function createAppState() {
     async removeSelected() {
       const ids = new Set(selectedInView());
       if (writing || !ids.size || !(await confirmDiscard(ids, "Remove"))) return;
-      await invoke("remove_tracks", { ids: [...ids] });
+      try {
+        await invoke("remove_tracks", { ids: [...ids] });
+      } catch (e) {
+        setMessage(errorMessage(e));
+        return;
+      }
       setTracks((t) => t.filter((x) => !ids.has(x.id)));
       forget(ids);
       setSelection({ ids: new Set(), anchor: null });
+      if (ids.has(cursor() ?? -1)) setCursor(null);
+      if (ids.has(editing()?.id ?? -1)) setEditing(null);
     },
     async clearList() {
       if (busy || !(await confirmDiscard(Object.keys(pending).map(Number), "Clear"))) return;
-      await invoke("clear_tracks");
+      try {
+        await invoke("clear_tracks");
+      } catch (e) {
+        setMessage(errorMessage(e));
+        return;
+      }
       forget(new Set(tracks().map((t) => t.id)));
       setTracks([]);
       setSelection({ ids: new Set(), anchor: null });

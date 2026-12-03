@@ -17,14 +17,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) const BATCH: usize = 64;
 
 pub(crate) fn file_error(e: WriteError) -> FileError {
-    let kind = if matches!(e, WriteError::ChangedOnDisk) {
-        "ChangedOnDisk"
-    } else {
-        "Write"
-    };
-    FileError {
-        kind,
-        message: e.to_string(),
+    match e {
+        WriteError::ChangedOnDisk => FileError {
+            kind: "ChangedOnDisk",
+            message: e.to_string(),
+        },
+        WriteError::Missing => FileError {
+            kind: "Missing",
+            message: e.to_string(),
+        },
+        e => FileError {
+            kind: "Write",
+            message: e.to_string(),
+        },
     }
 }
 

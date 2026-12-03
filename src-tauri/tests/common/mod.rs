@@ -28,7 +28,8 @@ impl TempDir {
             N.fetch_add(1, Ordering::SeqCst)
         ));
         std::fs::create_dir_all(&p).unwrap();
-        TempDir(p)
+        // Real path (macOS temp is behind /var -> /private/var), as an import records it.
+        TempDir(p.canonicalize().unwrap())
     }
     pub fn path(&self) -> &Path {
         &self.0
@@ -56,7 +57,8 @@ impl Drop for TempDir {
 pub fn snapshot(path: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let f = &mut File::open(path).unwrap();
-    let o = ParseOptions::new();
+    // Raw, as stored: lofty's implicit conversions would hide rewritten frames.
+    let o = ParseOptions::new().implicit_conversions(false);
     let id3 = |out: &mut Vec<_>, t: Option<&lofty::id3::v2::Id3v2Tag>| {
         for fr in t.into_iter().flatten() {
             out.push((fr.id_str().to_owned(), format!("{fr:?}")));

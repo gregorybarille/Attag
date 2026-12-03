@@ -118,6 +118,11 @@ pub fn thumbnail(
     let bytes = encode_jpeg(&img, 85)?;
     // A cache that cannot be written only costs a regeneration next time.
     let _ = write_atomic(&file(&store), &bytes);
+    // The URL names another picture (the file changed since its row was read):
+    // answering would cache the wrong image under that URL for good.
+    if store != name {
+        return Err("The cover changed since the row was read.".into());
+    }
     Ok(bytes)
 }
 

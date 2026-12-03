@@ -1124,17 +1124,25 @@ pub fn undo(
     // rename ran. If they still match that state, they take the file's state
     // now (a later save and its undo may have changed the time), so they can
     // still be undone; otherwise they stay stale.
+    // `execute` journals the reverse move: `path` is the old name again.
+    // Per old name: (size, mtime) when this rename ran, and now.
+    type Stamps = ((u64, u64), (u64, u64));
+    let moved: HashMap<&Path, Stamps> = back
+        .iter()
+        .filter_map(|b| {
+            Some((
+                b.path.as_path(),
+                (*was.get(&b.path)?, (b.size, b.modified_ms)),
+            ))
+        })
+        .collect();
+    // One pass over the journal, under the session lock (a nested loop took seconds at 50,000 entries).
     let mut s = lock(session);
-    for b in &back {
-        // `execute` journals the reverse move: `path` is the old name again.
-        let Some(&before) = was.get(&b.path) else {
-            continue;
-        };
-        for entry in s.journal.iter_mut().flat_map(|o| o.entries.iter_mut()) {
-            if entry.path == b.path && (entry.size, entry.modified_ms) == before {
-                entry.size = b.size;
-                entry.modified_ms = b.modified_ms;
-            }
+    for entry in s.journal.iter_mut().flat_map(|o| o.entries.iter_mut()) {
+        if let Some(&(before, now)) = moved.get(entry.path.as_path())
+            && (entry.size, entry.modified_ms) == before
+        {
+            (entry.size, entry.modified_ms) = now;
         }
     }
     drop(s);

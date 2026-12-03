@@ -230,7 +230,10 @@ export function App() {
           </Show>
         </div>
 
-        <Show when={app.coverPreview()}>{(id) => <CoverPreview id={id()} />}</Show>
+        {/* Keyed: a new row gets a new preview, so its size and format are read again. */}
+        <Show when={app.coverPreview()} keyed>
+          {(id) => <CoverPreview id={id} />}
+        </Show>
         <Show when={shortcuts()}>
           <ShortcutsOverlay onClose={() => setShortcuts(false)} />
         </Show>
@@ -605,13 +608,21 @@ function BatchPanel() {
     () => key(),
     () => void setDrafts({}),
   );
-  /** The shared value of a field, or null when the rows differ. */
-  const shared = (f: Field): string | null => {
+  /** Each field's shared value, or null when the rows differ: one pass over the rows for all fields. */
+  const sharedValues = createMemo(() => {
     const rs = rows();
-    if (!rs.length) return "";
-    const first: Value = current(rs[0], app.pending, f);
-    return rs.every((t) => sameValue(current(t, app.pending, f), first)) ? displayValue(first) : null;
-  };
+    const out = {} as Record<Field, string | null>;
+    for (const f of BATCH_FIELDS) {
+      if (!rs.length) {
+        out[f] = "";
+        continue;
+      }
+      const first: Value = current(rs[0], app.pending, f);
+      out[f] = rs.every((t) => sameValue(current(t, app.pending, f), first)) ? displayValue(first) : null;
+    }
+    return out;
+  });
+  const shared = (f: Field) => sharedValues()[f];
   const errors = createMemo(() => {
     const out: Partial<Record<Field, string>> = {};
     for (const [f, text] of Object.entries(drafts())) {

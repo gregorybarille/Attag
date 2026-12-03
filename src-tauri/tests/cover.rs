@@ -820,3 +820,73 @@ fn startup_cleans_only_undo_folders_of_closed_instances() {
     );
     assert!(!gone.exists() && !cache.join("undo").join("old.pic").exists());
 }
+
+#[test]
+fn a_thumbnail_url_naming_an_old_picture_is_not_answered_with_the_new_one() {
+    let dir = TempDir::new();
+    let p = dir.copy("sample.mp3", "c.mp3");
+    let old_hash = attag_lib::read::read_track(&p).unwrap().cover_hash.unwrap();
+    let mut png = Vec::new();
+    image::DynamicImage::new_rgb8(64, 64)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let pic = cover::prepare(
+        png,
+        cover::Embed {
+            max_dim: 1200,
+            quality: 85,
+        },
+    )
+    .unwrap();
+    attag_lib::write::set_front(&p, vec![pic.clone()], false).unwrap();
+    let cache = dir.path().join("cache");
+    // The webview caches each URL forever: the old URL must not get the new picture.
+    assert!(
+        cover::thumbnail(&cache, &old_hash, cover::ROW_THUMB, || cover::shown_bytes(
+            Some(&p)
+        ))
+        .is_err()
+    );
+    let new_hash = cover::hash(pic.data());
+    assert!(
+        cover::thumbnail(&cache, &new_hash, cover::ROW_THUMB, || cover::shown_bytes(
+            Some(&p)
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_cover_undo_with_its_stored_copy_gone_does_not_say_the_music_file_is_gone() {
+    let dir = TempDir::new();
+    let music = dir.path().join("music");
+    let cache = dir.path().join("cache");
+    dir.copy("sample.mp3", "music/a.mp3");
+    let file = dir.path().join("new.png");
+    std::fs::write(&file, image(300, 300, ImageFormat::Png)).unwrap();
+    let (session, tracks) = import_dir(&music);
+    write(
+        &session,
+        &[CoverItem {
+            ids: vec![tracks[0].id],
+            source: Source::File { path: file },
+        }],
+        &cache,
+        false,
+    );
+    std::fs::remove_dir_all(&cache).unwrap();
+    let id = attag_lib::session::lock(&session)
+        .journal
+        .last()
+        .unwrap()
+        .id;
+    let mut errors = Vec::new();
+    save::undo(&session, id, false, &WriteLog::disabled(), |e| {
+        if let TaskEvent::Batch { results, .. } = e {
+            errors.extend(results.into_iter().filter_map(|r| r.error));
+        }
+    })
+    .unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_ne!(errors[0].kind, "Missing", "{}", errors[0].message);
+}

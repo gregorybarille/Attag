@@ -2,7 +2,7 @@
 
 Personal desktop app for batch-editing audio tags and file names.
 Tauri 2 (Rust) + Solid 2 + TypeScript + Vite + Tailwind. Targets: macOS
-(universal) and Linux x86_64.
+(Apple Silicon) and Linux x86_64 (latest release of each major distribution).
 
 ## Read first
 

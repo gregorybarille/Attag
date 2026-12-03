@@ -17,6 +17,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (cmd === "import_paths" || cmd === "save_tags" || cmd === "undo_operation" || cmd === "rename_apply" || cmd === "cover_write") {
       return new Promise((resolve, reject) => (reply = { resolve, reject }));
     }
+    if (failCmds.has(cmd)) return Promise.reject({ kind: "Busy", message: "Another task is running." });
     if (cmd === "settings_load") return settingsFile === "throw" ? Promise.reject(new Error("io")) : Promise.resolve(settingsFile);
     if (cmd === "settings_save") settingsFile = (args as { settings: unknown }).settings;
     return Promise.resolve(cmd === "history_list" ? historyList : undefined);
@@ -24,6 +25,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 let confirmAnswer = false;
 let settingsFile: unknown = null;
+const failCmds = new Set<string>();
 let historyList: unknown[] = [];
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: async () => null, confirm: async () => confirmAnswer }));
 globalThis.requestAnimationFrame = ((f: FrameRequestCallback) => setTimeout(() => f(0), 0)) as typeof requestAnimationFrame;
@@ -47,6 +49,7 @@ function setup() {
 }
 
 beforeEach(() => {
+  failCmds.clear();
   settingsFile = null;
   historyList = [];
   channel = null;
@@ -453,5 +456,98 @@ describe("log", () => {
     await done;
     expect(app.log()).toHaveLength(1);
     expect(app.log()[0]).toMatchObject({ label: "Importing", failures: [{ path: "/m/bad.mp3", message: "Not an audio file" }] });
+  });
+});
+
+describe("final review", () => {
+  it("a save result that arrives late clears only what was saved, not a newer edit", async () => {
+    const app = await withRows(2);
+    app.edit([1, 2], { title: "Saved title" });
+    await tick();
+    const saving = app.save(false);
+    const ch = channel!;
+    ch({ kind: "batch", results: [{ id: 1, track: { ...track(1), title: "Saved title" }, error: null }], done: 1 });
+    reply!.resolve({ succeeded: 2, failed: 0, cancelled: false });
+    // The webview falls behind on channel messages; the reply's fallback ends the task.
+    await new Promise((r) => setTimeout(r, 3100));
+    await saving;
+    await tick();
+    app.edit([2], { album: "Typed after the save ended" });
+    await tick();
+    ch({ kind: "batch", results: [{ id: 2, track: { ...track(2), title: "Saved title" }, error: null }], done: 2 });
+    ch({ kind: "finished", summary: { succeeded: 2, failed: 0, cancelled: false } } as never);
+    await tick();
+    expect(app.pending[2]).toEqual({ album: "Typed after the save ended" });
+    expect(app.unsaved()).toBe(1);
+    expect(app.history().undo.flat().some((c) => c.id === 2 && c.field === "album")).toBe(true);
+    // Undoing past the partly saved row keeps the count true (it once went to -1).
+    app.undo();
+    await tick();
+    app.undo();
+    await tick();
+    expect(app.unsaved()).toBe(Object.values(app.pending).reduce((n, r) => n + Object.keys(r).length, 0));
+    expect(app.unsaved()).toBeGreaterThanOrEqual(0);
+  }, 10000);
+
+  it("a failing remove or clear says so and keeps the rows", async () => {
+    const app = await withRows(3);
+    app.click(0, { toggle: false, range: false });
+    await tick();
+    failCmds.add("remove_tracks");
+    await app.removeSelected();
+    await tick();
+    expect(app.tracks()).toHaveLength(3);
+    expect(app.message()).toMatch(/Another task is running/);
+    failCmds.add("clear_tracks");
+    await app.clearList();
+    await tick();
+    expect(app.tracks()).toHaveLength(3);
+  });
+
+  it("Enter on a cursor row the filter hides opens no editor", async () => {
+    const app = await withRows(3);
+    app.click(0, { toggle: false, range: false });
+    await tick();
+    app.setQuery("no-such-row");
+    await tick();
+    app.startEdit();
+    await tick();
+    expect(app.editing()).toBeNull();
+  });
+
+  it("removing the cursor row clears the cursor", async () => {
+    const app = await withRows(3);
+    app.click(1, { toggle: false, range: false });
+    await tick();
+    confirmAnswer = true;
+    await app.removeSelected();
+    await tick();
+    confirmAnswer = false;
+    expect(app.cursor()).toBeNull();
+    app.startEdit();
+    await tick();
+    expect(app.editing()).toBeNull();
+  });
+
+  it("the unsaved count follows edits, undo, redo, saves and removals", async () => {
+    const app = await withRows(3);
+    app.edit([1, 2], { title: "x", album: "y" });
+    await tick();
+    expect(app.unsaved()).toBe(4);
+    app.undo();
+    await tick();
+    expect(app.unsaved()).toBe(0);
+    app.redo();
+    await tick();
+    expect(app.unsaved()).toBe(4);
+    app.edit([2], { title: null });
+    await tick();
+    expect(app.unsaved()).toBe(4);
+    app.revertSelected();
+    app.click(0, { toggle: false, range: false });
+    await tick();
+    app.revertSelected();
+    await tick();
+    expect(app.unsaved()).toBe(2);
   });
 });

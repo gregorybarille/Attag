@@ -60,9 +60,13 @@ export function revertChanges(ids: Iterable<TrackId>, pending: Pending): Change[
 }
 
 /** Writes one side of `changes` into a pending map (a store draft or a plain object). */
-export function applyChanges(pending: Pending, changes: readonly Change[], side: "before" | "after") {
+/** Applies one side of `changes`; returns the change in the number of pending fields. */
+export function applyChanges(pending: Pending, changes: readonly Change[], side: "before" | "after"): number {
+  let n = 0;
   for (const c of changes) {
     const v = c[side];
+    const had = !!pending[c.id] && c.field in pending[c.id];
+    n += (v === undefined ? 0 : 1) - (had ? 1 : 0);
     if (v === undefined) {
       if (pending[c.id]) {
         delete pending[c.id][c.field];
@@ -72,6 +76,7 @@ export function applyChanges(pending: Pending, changes: readonly Change[], side:
       (pending[c.id] ??= {})[c.field] = v;
     }
   }
+  return n;
 }
 
 export function record(h: History, changes: Change[]): History {
