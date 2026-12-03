@@ -1,12 +1,14 @@
-import { For, Show, createMemo, createSignal, onSettled, useContext } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onSettled, useContext } from "solid-js";
+import { current, displayValue, parseValue } from "./lib/edits";
 import { AppContext } from "./state";
-import { COLUMNS, type Column } from "./lib/columns";
+import { COLUMNS, type Column, type ColumnId } from "./lib/columns";
 import { visibleRange } from "./lib/virtual";
 import type { Track } from "./types";
-import { Icon } from "./icons";
+import { coverUrl } from "./CoverPanel";
 
-const ROW_H = 26;
 const HEADER_H = 30;
+/** Pointer travel before a press on a header becomes a column drag instead of a sort click. */
+const DRAG_START_PX = 4;
 const OVERSCAN = 8;
 
 export function Table() {
@@ -15,92 +17,326 @@ export function Table() {
   let scroller!: HTMLDivElement;
   const [scrollTop, setScrollTop] = createSignal(0);
   const [viewportH, setViewportH] = createSignal(0);
+  // Thumbnails not seen yet load only once scrolling pauses, so a fast scroll requests nothing.
+  const [scrolling, setScrolling] = createSignal(false);
+  let scrollTimer: ReturnType<typeof setTimeout> | undefined;
+  const loaded = new Set<string>();
+  const rowH = () => (app.density() === "comfortable" ? 32 : 26);
   // Widths live in CSS variables on the root so resizing never re-renders rows.
-  const widths: Record<string, number> = Object.fromEntries(COLUMNS.map((c) => [c.id, c.width]));
+  const width = (id: ColumnId) => app.widths()[id] ?? COLUMNS.find((c) => c.id === id)!.width;
+  createEffect(
+    () => COLUMNS.map((c) => width(c.id)),
+    (ws) => {
+      COLUMNS.forEach((c, i) => root?.style.setProperty(`--w-${c.id}`, `${ws[i]}px`));
+    },
+  );
+  // Column being dragged to a new place, and where it would land (x of the gap, in header coordinates).
+  const [drag, setDrag] = createSignal<{ id: ColumnId; x: number } | null>(null);
+  let header!: HTMLDivElement;
 
   const range = createMemo(() =>
-    visibleRange(scrollTop(), viewportH() - HEADER_H, ROW_H, app.view().length, OVERSCAN),
+    visibleRange(scrollTop(), viewportH() - HEADER_H, rowH(), app.view().length, OVERSCAN),
   );
   const rows = createMemo(() => app.view().slice(range().start, range().end));
 
   onSettled(() => {
     const ro = new ResizeObserver(() => setViewportH(scroller.clientHeight));
     ro.observe(scroller);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      clearTimeout(scrollTimer);
+    };
   });
 
   function scrollToIndex(i: number) {
-    const top = i * ROW_H;
+    const h = rowH();
+    const top = i * h;
     const visible = scroller.clientHeight - HEADER_H;
     if (top < scroller.scrollTop) scroller.scrollTop = top;
-    else if (top + ROW_H > scroller.scrollTop + visible) scroller.scrollTop = top + ROW_H - visible;
+    else if (top + h > scroller.scrollTop + visible) scroller.scrollTop = top + h - visible;
   }
 
   function onKeyDown(e: KeyboardEvent) {
-    const page = Math.max(1, Math.floor((scroller.clientHeight - HEADER_H) / ROW_H) - 1);
-    const delta = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page }[e.key];
+    // Keys typed in the cell editor are its own.
+    if (e.target !== scroller) return;
+    if (e.key === "Enter" && e.shiftKey) {
+      e.preventDefault();
+      const t = app.byId().get(app.cursor() ?? -1);
+      if (t?.cover_hash) app.setCoverPreview(t.id);
+      return;
+    }
+    if (e.key === "F2" || e.key === "Enter") {
+      e.preventDefault();
+      const i = app.startEdit();
+      if (i != null) scrollToIndex(i);
+      return;
+    }
+    if (e.key === " ") {
+      // Space adds or removes the cursor row, like Cmd/Ctrl+click.
+      e.preventDefault();
+      const i = app.view().findIndex((t) => t.id === app.cursor());
+      if (i >= 0) app.click(i, { toggle: true, range: false });
+      return;
+    }
+    const page = Math.max(1, Math.floor((scroller.clientHeight - HEADER_H) / rowH()) - 1);
+    const n = app.view().length;
+    const delta = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page, Home: -n, End: n }[e.key];
     if (!delta) return;
     e.preventDefault();
     const i = app.moveCursor(delta, e.shiftKey);
     if (i != null) scrollToIndex(i);
   }
 
-  function startResize(e: PointerEvent, id: string) {
+  function startResize(e: PointerEvent, id: ColumnId) {
     e.preventDefault();
+    e.stopPropagation();
     const handle = e.currentTarget as HTMLElement;
     handle.setPointerCapture(e.pointerId);
     const startX = e.clientX;
-    const start = widths[id];
+    const start = width(id);
+    let w = start;
     const move = (ev: PointerEvent) => {
-      widths[id] = Math.max(24, Math.round(start + ev.clientX - startX));
-      root.style.setProperty(`--w-${id}`, `${widths[id]}px`);
+      w = Math.max(24, Math.round(start + ev.clientX - startX));
+      root.style.setProperty(`--w-${id}`, `${w}px`);
     };
     const end = () => {
       handle.removeEventListener("pointermove", move);
       handle.removeEventListener("pointerup", end);
       handle.removeEventListener("pointercancel", end);
+      // Stored once at the end, so a drag re-renders nothing.
+      app.setColumnWidth(id, w);
     };
     handle.addEventListener("pointermove", move);
     handle.addEventListener("pointerup", end);
     handle.addEventListener("pointercancel", end);
   }
 
+  /** Where a column dropped at clientX lands: its index among the other columns, and the gap's x. */
+  function dropTarget(id: ColumnId, clientX: number): { index: number; x: number } {
+    const cells = [...header.querySelectorAll<HTMLElement>("[data-col]")];
+    const origin = header.getBoundingClientRect().left;
+    let index = 0;
+    let x = 0;
+    for (const c of cells) {
+      const r = c.getBoundingClientRect();
+      if (c.dataset.col !== id && clientX > r.left + r.width / 2) index++;
+      if (clientX > r.left + r.width / 2) x = r.right - origin;
+    }
+    return { index, x };
+  }
+
+  /** A press on a header: a click sorts, a drag moves the column (pointer events, no HTML5 drag and drop). */
+  function pressHeader(e: PointerEvent, column: Column) {
+    if (e.button !== 0) return;
+    const cell = e.currentTarget as HTMLElement;
+    cell.setPointerCapture(e.pointerId);
+    const startX = e.clientX;
+    let dragging = false;
+    const move = (ev: PointerEvent) => {
+      if (!dragging && Math.abs(ev.clientX - startX) < DRAG_START_PX) return;
+      dragging = true;
+      setDrag({ id: column.id, x: dropTarget(column.id, ev.clientX).x });
+    };
+    const end = (ev: PointerEvent) => {
+      cell.removeEventListener("pointermove", move);
+      cell.removeEventListener("pointerup", end);
+      cell.removeEventListener("pointercancel", end);
+      setDrag(null);
+      if (ev.type === "pointercancel") return;
+      if (dragging) app.moveColumn(column.id, dropTarget(column.id, ev.clientX).index);
+      else app.sortBy(column);
+      // A mouse click leaves the arrow keys working on the rows, as before headers took focus.
+      scroller.focus({ preventScroll: true });
+    };
+    cell.addEventListener("pointermove", move);
+    cell.addEventListener("pointerup", end);
+    cell.addEventListener("pointercancel", end);
+  }
+
+  /** Keyboard on a focused header: Enter or Space sorts, Alt+arrows resize, Alt+Shift+arrows move. */
+  function headerKey(e: KeyboardEvent, column: Column) {
+    const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      app.sortBy(column);
+    } else if (step && e.altKey && e.shiftKey) {
+      e.preventDefault();
+      app.moveColumn(column.id, app.columnIds().indexOf(column.id) + step);
+      // The header is re-created in its new place; keep the focus on it.
+      queueMicrotask(() => header.querySelector<HTMLElement>(`[data-col="${column.id}"]`)?.focus());
+    } else if (step && e.altKey) {
+      e.preventDefault();
+      app.setColumnWidth(column.id, width(column.id) + step * 16);
+    }
+  }
+
   const HeaderCell = (props: { column: Column }) => (
     <div
       role="columnheader"
+      data-col={props.column.id}
+      tabindex="0"
       aria-sort={app.sort()?.column.id === props.column.id ? (app.sort()!.dir === "asc" ? "ascending" : "descending") : "none"}
-      title={props.column.label}
-      class={["relative flex shrink-0 items-center gap-1 px-2 hover:bg-accent hover:text-foreground", { "justify-end": props.column.numeric, "text-foreground": app.sort()?.column.id === props.column.id }]}
+      aria-label={props.column.label}
+      title={`${props.column.label}: click to sort, drag to move`}
+      class={[
+        "relative flex shrink-0 cursor-default items-center gap-1 px-2 outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60",
+        { "justify-end": props.column.numeric, "text-foreground": app.sort()?.column.id === props.column.id, "opacity-50": drag()?.id === props.column.id },
+      ]}
       style={{ width: `var(--w-${props.column.id})` }}
-      onClick={(e) => {
-        if (!(e.target as HTMLElement).dataset.resize) app.sortBy(props.column);
-      }}
+      onPointerDown={(e) => pressHeader(e, props.column)}
+      onKeyDown={(e) => headerKey(e, props.column)}
     >
       <span class="truncate">{props.column.icon ? "" : props.column.label}</span>
       <Show when={app.sort()?.column.id === props.column.id}>
         <span class="text-[9px] text-primary">{app.sort()?.dir === "asc" ? "▲" : "▼"}</span>
       </Show>
       <div
-        data-resize="1"
         class="absolute top-1.5 right-0 h-[calc(100%-12px)] w-1.5 cursor-col-resize border-r hover:border-primary hover:border-r-2"
         onPointerDown={(e) => startResize(e, props.column.id)}
       />
     </div>
   );
 
-  const Cell = (props: { column: Column; track: Track }) => (
+  /** Inline editor. Enter commits, Esc cancels, Tab commits and moves on; invalid text cannot be committed. */
+  const Editor = (props: { column: Column; track: Track }) => {
+    let input!: HTMLInputElement;
+    let closed = false;
+    // Text the editor opened with: leaving it unchanged edits nothing (no trimming or re-splitting).
+    let initial = "";
+    const field = () => props.column.field!;
+    // Starts from the cell's current value; the row's edits do not change while its editor is open.
+    const [draft, setDraft] = createSignal(() => displayValue(current(props.track, app.pending, field())));
+    const parsed = createMemo(() => parseValue(field(), draft()));
+    const error = () => {
+      const p = parsed();
+      return "error" in p ? p.error : null;
+    };
+    onSettled(() => {
+      initial = input.value;
+      input.focus();
+      input.select();
+    });
+    const commit = () => {
+      if (draft() === initial) {
+        closed = true;
+        return true;
+      }
+      const p = parsed();
+      if ("error" in p) return false;
+      closed = true;
+      app.edit([props.track.id], { [field()]: p.value });
+      return true;
+    };
+    const close = () => {
+      closed = true;
+      app.setEditing(null);
+      scroller.focus();
+    };
+    return (
+      <div class="relative z-10 h-full min-w-24">
+        <input
+          ref={input}
+          value={draft()}
+          aria-label={props.column.label}
+          aria-invalid={error() ? "true" : "false"}
+          class={["h-full w-full rounded-sm border bg-background px-1.5 outline-none", error() ? "border-destructive" : "border-primary"]}
+          onInput={(e) => setDraft(e.currentTarget.value)}
+          onClick={(e) => e.stopPropagation()}
+          onDblClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            // Shortcuts with Cmd/Ctrl (save, undo) still reach the window handler.
+            if (!(e.metaKey || e.ctrlKey)) e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              if (commit()) close();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              close();
+            } else if (e.key === "Tab") {
+              e.preventDefault();
+              if (!commit()) return;
+              const row = app.editNext(props.track.id, props.column.id, e.shiftKey);
+              if (row == null) scroller.focus();
+              else scrollToIndex(row);
+            }
+          }}
+          onBlur={() => {
+            // Clicking away keeps valid text and drops invalid text.
+            if (closed) return;
+            commit();
+            app.setEditing(null);
+          }}
+        />
+        <Show when={error()}>
+          <div role="alert" class="absolute top-full left-0 z-20 mt-1 w-max max-w-72 rounded-md border border-destructive/60 bg-popover px-2 py-1 text-xs whitespace-normal text-destructive shadow-lg">
+            {error()}
+          </div>
+        </Show>
+      </div>
+    );
+  };
+
+  const Thumb = (props: { id: number; hash: string }) => {
+    const url = () => coverUrl(`thumb/${props.id}/${props.hash}`);
+    return (
+      <button
+        class="size-5 overflow-hidden rounded-[3px] bg-muted outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+        aria-label="Show cover"
+        title={`Show cover (${navigator.userAgent.includes("Mac") ? "⇧" : "Shift+"}Enter)`}
+        // Kept out of the Tab order: Shift+Enter on the grid opens the cursor row's cover.
+        tabindex="-1"
+        onClick={(e) => {
+          e.stopPropagation();
+          app.setCoverPreview(props.id);
+        }}
+      >
+        <img
+          src={loaded.has(url()) || !scrolling() ? url() : undefined}
+          alt=""
+          draggable={false}
+          class="size-full object-cover"
+          onLoad={(e) => void loaded.add(e.currentTarget.getAttribute("src") ?? "")}
+        />
+      </button>
+    );
+  };
+
+  const Cell = (props: { column: Column; track: Track }) => {
+    const edits = () => app.pending[props.track.id];
+    const edited = () => !!props.column.field && !!edits() && props.column.field in edits()!;
+    // An edited cell shows its pending value through the column's own formatter.
+    const text = () =>
+      edited() ? props.column.text({ ...props.track, [props.column.field!]: edits()![props.column.field!] } as Track) : props.column.text(props.track);
+    const isEditing = () => {
+      const e = app.editing();
+      return !!e && e.id === props.track.id && e.column === props.column.id;
+    };
+    const active = () => app.cursor() === props.track.id && app.activeColumn() === props.column.id;
+    return (
     <div
       role="gridcell"
-      class={["shrink-0 truncate px-2", { "text-right tabular-nums": props.column.numeric, "flex items-center justify-center": props.column.icon }]}
+      aria-readonly={props.column.field ? "false" : "true"}
+      class={[
+        // Icon columns have no padding: a 20 px thumbnail in a 28 px column would be clipped.
+        props.column.icon ? "shrink-0" : "shrink-0 px-2",
+        isEditing() ? "h-full overflow-visible px-0.5 py-0.5" : "truncate",
+        {
+          "text-right tabular-nums": props.column.numeric && !isEditing(),
+          "flex items-center justify-center": props.column.icon,
+          "bg-warning/15 text-foreground": edited() && !isEditing(),
+          "outline outline-1 -outline-offset-1 outline-primary/70": active() && !isEditing(),
+        },
+      ]}
       style={{ width: `var(--w-${props.column.id})` }}
+      title={edited() ? "Unsaved edit" : undefined}
+      onClick={() => app.setActiveColumn(props.column.id)}
+      onDblClick={() => props.column.field && app.startEdit(props.track.id, props.column.id)}
     >
-      <Show when={props.column.icon} fallback={props.column.text(props.track)}>
+      <Show when={!isEditing()} fallback={<Editor column={props.column} track={props.track} />}>
+      <Show when={props.column.icon} fallback={text()}>
         <Show when={props.column.id === "cover"}>
-          <Show when={props.track.has_cover}>
-            <span role="img" aria-label="Has cover" title="Has embedded cover" class="text-success">
-              <Icon name="image" class="size-3.5" />
-            </span>
-          </Show>
+          <Show when={props.track.cover_hash}>{(h) => <Thumb id={props.track.id} hash={h()} />}</Show>
         </Show>
         <Show when={props.column.id === "tags" && props.track.other_tags.length > 0}>
           <span
@@ -112,14 +348,16 @@ export function Table() {
           </span>
         </Show>
       </Show>
+      </Show>
     </div>
-  );
+    );
+  };
 
   return (
     <div
       ref={(el) => {
         root = el;
-        for (const c of COLUMNS) el.style.setProperty(`--w-${c.id}`, `${c.width}px`);
+        for (const c of COLUMNS) el.style.setProperty(`--w-${c.id}`, `${width(c.id)}px`);
       }}
       class="flex h-full min-h-0 flex-col select-none"
     >
@@ -129,31 +367,48 @@ export function Table() {
         aria-rowcount={app.view().length + 1}
         tabindex="0"
         class="min-h-0 flex-1 overflow-auto outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60"
-        onScroll={() => setScrollTop(scroller.scrollTop)}
+        onScroll={() => {
+          setScrollTop(scroller.scrollTop);
+          setScrolling(true);
+          clearTimeout(scrollTimer);
+          scrollTimer = setTimeout(() => setScrolling(false), 150);
+        }}
         onKeyDown={onKeyDown}
       >
         <div
+          ref={header}
           role="row"
           aria-rowindex={1}
           class="sticky top-0 z-10 flex w-max min-w-full border-b bg-card text-xs text-muted-foreground"
           style={{ height: `${HEADER_H}px` }}
         >
           <For each={app.columns()}>{(c) => <HeaderCell column={c} />}</For>
+          <Show when={drag()}>
+            {(d) => <div class="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-primary" style={{ left: `${Math.max(0, d().x - 1)}px` }} />}
+          </Show>
         </div>
-        <div class="relative" style={{ height: `${app.view().length * ROW_H}px` }}>
-          <For each={rows()} keyed={false}>
+        <div class="relative" style={{ height: `${app.view().length * rowH()}px` }}>
+          {/* Keyed by track id: an open cell editor stays with its row when rows scroll or re-sort. */}
+          <For each={rows()} keyed={(t) => t.id}>
             {(t, i) => (
               <div
                 role="row"
-                aria-rowindex={range().start + i + 2}
+                aria-rowindex={range().start + i() + 2}
                 aria-selected={app.selection().ids.has(t().id) ? "true" : "false"}
+                title={app.rowErrors[t().id]?.message}
                 class={[
                   "absolute left-0 flex w-max min-w-full items-center border-b border-border/40",
-                  app.selection().ids.has(t().id) ? "bg-primary/20" : "hover:bg-accent",
-                  { "shadow-[inset_2px_0_0_var(--color-primary)]": app.cursor() === t().id },
+                  // The editing row sits above the rows after it, so the validation message is not covered.
+                  { "text-destructive": !!app.rowErrors[t().id], "z-10": app.editing()?.id === t().id },
+                  app.selection().ids.has(t().id) ? "bg-primary/20" : app.rowErrors[t().id] ? "bg-destructive/10" : "hover:bg-accent",
+                  app.cursor() === t().id
+                    ? "shadow-[inset_2px_0_0_var(--color-primary)]"
+                    : app.rowErrors[t().id]
+                      ? "shadow-[inset_3px_0_0_var(--color-destructive)]"
+                      : { "shadow-[inset_3px_0_0_var(--color-warning)]": !!app.pending[t().id] },
                 ]}
-                style={{ height: `${ROW_H}px`, transform: `translateY(${(range().start + i) * ROW_H}px)` }}
-                onClick={(e) => app.click(range().start + i, { toggle: e.metaKey || e.ctrlKey, range: e.shiftKey })}
+                style={{ height: `${rowH()}px`, transform: `translateY(${(range().start + i()) * rowH()}px)` }}
+                onClick={(e) => app.click(range().start + i(), { toggle: e.metaKey || e.ctrlKey, range: e.shiftKey })}
               >
                 <For each={app.columns()}>{(c) => <Cell column={c} track={t()} />}</For>
               </div>

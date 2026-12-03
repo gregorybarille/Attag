@@ -45,14 +45,39 @@ fn scan_filters_hidden_unsupported_and_symlinks() {
     assert_eq!(names(&paths), ["a.mp3", "b.FLAC"]);
     assert!(errors.is_empty());
 
-    // A dropped symlink is not followed either.
-    let (paths, _) = collect(
+    // A dropped symlink is not followed either, and says so.
+    let (paths, errors) = collect(
         &[dir.path().join("linkdir"), dir.path().join("link.mp3")],
         &HashSet::new(),
         &AtomicBool::new(false),
         |_| {},
     );
     assert!(paths.is_empty());
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].reason.contains("symbolic link"), "{errors:?}");
+}
+
+#[test]
+fn one_file_reached_by_two_spellings_is_imported_once() {
+    let dir = TempDir::new();
+    dir.copy("sample.mp3", "real/a.mp3");
+    let real = dir.path().join("real");
+    let alias = real.join("..").join("real");
+    let (paths, _) = collect(
+        &[real.clone(), alias.clone()],
+        &HashSet::new(),
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    // Already in the session under its plain path: the alias adds nothing.
+    let (paths, _) = collect(
+        &[alias],
+        &paths.into_iter().collect(),
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(paths.is_empty(), "{paths:?}");
 }
 
 #[test]
@@ -241,4 +266,26 @@ fn import_ends_with_a_finished_event() {
         |e| last = Some(e),
     );
     assert!(matches!(last, Some(ImportEvent::Finished { summary }) if summary.imported == 1));
+}
+
+#[test]
+fn an_import_running_when_the_list_is_cleared_adds_nothing_to_the_new_session() {
+    // A webview reload clears the session while an import from the old page runs.
+    let dir = TempDir::new();
+    dir.copy("sample.mp3", "a.mp3");
+    dir.copy("sample.flac", "b.flac");
+    let session = Mutex::new(Session::default());
+    let mut rows = 0;
+    import::run(
+        &session,
+        &[dir.path().to_path_buf()],
+        &AtomicBool::new(false),
+        |e| match e {
+            ImportEvent::Started { .. } => lock(&session).clear(),
+            ImportEvent::Batch { tracks, .. } => rows += tracks.len(),
+            _ => {}
+        },
+    );
+    assert_eq!(lock(&session).paths().len(), 0);
+    assert_eq!(rows, 0);
 }

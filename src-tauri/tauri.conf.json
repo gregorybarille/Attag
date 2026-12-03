@@ -18,11 +18,12 @@
         "height": 760,
         "minWidth": 640,
         "minHeight": 400,
-        "dragDropEnabled": true
+        "dragDropEnabled": true,
+        "visible": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: cover: http://cover.localhost"
     }
   },
   "bundle": {
@@ -34,6 +35,18 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "category": "Music",
+    "shortDescription": "Batch-edit audio tags and file names",
+    "longDescription": "Attag edits tags and file names of many audio files at once: MP3, FLAC, M4A, OGG, Opus, WAV and AIFF. Lossless tag writes, Power Rename, cover art, undo.",
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
+    "linux": {
+      "deb": {
+        "section": "sound"
+      },
+      "rpm": {}
+    }
   }
 }

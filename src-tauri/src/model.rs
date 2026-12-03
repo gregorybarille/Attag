@@ -1,6 +1,6 @@
 //! IPC payload types. `src/types.ts` mirrors this module by hand; change both together.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub type TrackId = u64;
 
@@ -38,6 +38,10 @@ pub struct Track {
     pub date: Option<String>,
     pub genres: Vec<String>,
     pub has_cover: bool,
+    /// Hash of the picture the row shows (the front cover, else the first picture).
+    pub cover_hash: Option<String>,
+    /// The primary tag holds a front cover (in MP4, any picture).
+    pub front_cover: bool,
     pub duration_ms: u64,
     pub bitrate_kbps: Option<u32>,
     pub sample_rate_hz: Option<u32>,
@@ -79,4 +83,77 @@ pub struct ImportSummary {
     pub imported: usize,
     pub failed: usize,
     pub cancelled: bool,
+}
+
+/// One field change sent by the frontend. `None` or an empty list clears the field.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "field", content = "value", rename_all = "snake_case")]
+pub enum FieldEdit {
+    TrackNo(Option<u32>),
+    TrackTotal(Option<u32>),
+    DiscNo(Option<u32>),
+    DiscTotal(Option<u32>),
+    Title(Option<String>),
+    Artists(Vec<String>),
+    AlbumArtist(Option<String>),
+    Album(Option<String>),
+    Date(Option<String>),
+    Genres(Vec<String>),
+}
+
+/// The edits for one row, as sent by `save_tags`.
+#[derive(Deserialize, Clone, Debug)]
+pub struct SaveItem {
+    pub id: TrackId,
+    pub edits: Vec<FieldEdit>,
+}
+
+/// Why one file of a save or undo failed. `kind` is stable:
+/// `ChangedOnDisk`, `Missing` (row no longer in the list) or `Write`.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct FileError {
+    pub kind: &'static str,
+    pub message: String,
+}
+
+/// The outcome for one file. On success `track` is the file read back.
+#[derive(Serialize, Clone, Debug)]
+pub struct FileResult {
+    pub id: TrackId,
+    pub track: Option<Track>,
+    pub error: Option<FileError>,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct TaskSummary {
+    pub succeeded: usize,
+    pub failed: usize,
+    pub cancelled: bool,
+}
+
+/// Streamed by `save_tags` and `undo_operation`. `finished` is always last.
+#[derive(Serialize, Clone, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskEvent {
+    Started {
+        total: usize,
+    },
+    Batch {
+        results: Vec<FileResult>,
+        done: usize,
+    },
+    Finished {
+        summary: TaskSummary,
+    },
+}
+
+/// One applied operation as listed in the History panel, newest first.
+#[derive(Serialize, Clone, Debug)]
+pub struct OperationInfo {
+    pub id: u64,
+    pub label: String,
+    pub files: usize,
+    pub time_ms: u64,
+    /// "save" or "rename".
+    pub kind: &'static str,
 }

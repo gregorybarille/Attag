@@ -1,25 +1,41 @@
-import { For, Show, createSignal, onSettled, useContext } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, flush, onSettled, useContext } from "solid-js";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { AppContext, createAppState } from "./state";
-import { COLUMNS } from "./lib/columns";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { confirm } from "@tauri-apps/plugin-dialog";
+import { AppContext, createAppState, logDetails, type LogEntry } from "./state";
+import { COLUMNS, COLUMN_BY_ID } from "./lib/columns";
+import { MISSING_FIELDS, NO_QUICK_FILTERS, quickFilterCount, type MissingField } from "./lib/filter";
+import type { Density, Theme } from "./lib/settings";
+import { FIELD_LABELS, current, displayValue, parseValue, sameValue, type Field, type Value } from "./lib/edits";
 import { Icon } from "./icons";
 import { Table } from "./Table";
+import { PanelShell, btn } from "./ui";
+import { RenamePanel } from "./RenamePanel";
+import { CoverPanel, CoverPreview } from "./CoverPanel";
+import { parseMaxDim, parseQuality } from "./lib/cover";
 
-const base =
-  "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-md px-3 font-medium whitespace-nowrap outline-none " +
-  "focus-visible:ring-2 focus-visible:ring-primary/60 disabled:pointer-events-none disabled:opacity-40";
-const btn = {
-  primary: `${base} bg-primary text-primary-foreground hover:bg-primary/90`,
-  outline: `${base} border bg-background hover:bg-accent`,
-  ghost: `${base} hover:bg-accent`,
-};
 const isMac = navigator.userAgent.includes("Mac");
 const mod = isMac ? "⌘" : "Ctrl+";
+const alt = isMac ? "⌥" : "Alt+";
+const shift = isMac ? "⇧" : "Shift+";
 
 export function App() {
   const app = createAppState();
   const [dragging, setDragging] = createSignal(false);
-  let filterInput!: HTMLInputElement;
+  const [shortcuts, setShortcuts] = createSignal(false);
+  const logFailures = createMemo(() => app.log().reduce((n, e) => n + e.failures.length, 0));
+  createEffect(
+    () => app.theme(),
+    (t) => {
+      const el = document.documentElement;
+      if (t === "system") delete el.dataset.theme;
+      else el.dataset.theme = t;
+    },
+  );
+  const selectionHasEdits = createMemo(() => app.selectedInView().some((id) => app.pending[id]));
+  let filterInput: HTMLInputElement | undefined;
+  // With an empty list the only actions are the ones in the middle of the window.
+  const hasRows = () => app.tracks().length > 0 || !!app.progress();
   let filterTimer: ReturnType<typeof setTimeout> | undefined;
 
   onSettled(() => {
@@ -27,18 +43,39 @@ export function App() {
       const cmd = isMac ? e.metaKey : e.ctrlKey;
       const key = e.key.toLowerCase();
       const inField = (e.target as HTMLElement).closest?.("input, textarea, select");
+      // The shortcut overlay is modal: only Esc and its own toggle act while it is open.
+      if (shortcuts() && e.key !== "Escape" && e.key !== "?" && !(cmd && e.key === "/")) {
+        if (cmd) e.preventDefault();
+        return;
+      }
       if (cmd && key === "o") {
         e.preventDefault();
         void app.openFiles();
       } else if (cmd && key === "f") {
         e.preventDefault();
-        filterInput.focus();
-        filterInput.select();
+        filterInput?.focus();
+        filterInput?.select();
       } else if (cmd && key === "a" && !inField) {
         e.preventDefault();
         app.selectAll();
+      } else if (cmd && key === "s") {
+        e.preventDefault();
+        // Commit an open cell editor first (its blur commits), then let the edit land.
+        (document.activeElement as HTMLElement | null)?.blur();
+        flush();
+        void app.save(false);
+      } else if (cmd && key === "z" && !inField) {
+        // In a text field, Cmd+Z stays the field's own text undo.
+        e.preventDefault();
+        if (e.shiftKey) app.redo();
+        else app.undo();
+      } else if ((e.key === "?" && !inField && !cmd) || (cmd && e.key === "/")) {
+        e.preventDefault();
+        setShortcuts((v) => !v);
       } else if (e.key === "Escape") {
-        app.setPanel(null);
+        if (shortcuts()) setShortcuts(false);
+        else if (app.coverPreview() != null) app.setCoverPreview(null);
+        else app.setPanel(null);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -56,9 +93,26 @@ export function App() {
       })
       .then((u) => (disposed ? u() : (unlisten = u)));
 
+    // Closing with unsaved edits asks first. Tauri closes the window unless the handler prevents it.
+    let unlistenClose: (() => void) | undefined;
+    void getCurrentWindow()
+      .onCloseRequested(async (e) => {
+        if (!app.unsaved()) return;
+        const n = app.unsaved();
+        const ok = await confirm(`There ${n === 1 ? "is 1 unsaved edit" : `are ${n} unsaved edits`}. Quit anyway? The edits are lost.`, {
+          title: "Unsaved edits",
+          kind: "warning",
+          okLabel: "Quit",
+          cancelLabel: "Cancel",
+        }).catch(() => false);
+        if (!ok) e.preventDefault();
+      })
+      .then((u) => (disposed ? u() : (unlistenClose = u)));
+
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenClose?.();
       window.removeEventListener("keydown", onKey);
       clearTimeout(filterTimer);
     };
@@ -70,11 +124,12 @@ export function App() {
         <header class="flex items-center justify-between gap-2 border-b px-5 py-3">
           <h1 class="text-base font-semibold">Library</h1>
           <div class="flex items-center gap-2">
-            <button class={btn.ghost} disabled={app.selectedInView().length === 0} onClick={() => void app.removeSelected()} title="Remove the selected rows from the list. Files are not deleted.">
+            <Show when={hasRows()}>
+            <button class={btn.ghost} disabled={app.selectedInView().length === 0 || app.isWriting()} onClick={() => void app.removeSelected()} title="Remove the selected rows from the list. Files are not deleted.">
               <Icon name="listMinus" />
               Remove from list
             </button>
-            <button class={btn.ghost} disabled={app.tracks().length === 0 || app.progress() !== null} onClick={() => void app.clearList()} title="Empty the list. Files are not deleted.">
+            <button class={btn.ghost} disabled={app.tracks().length === 0 || app.isBusy()} onClick={() => void app.clearList()} title="Empty the list. Files are not deleted.">
               <Icon name="listX" />
               Clear list
             </button>
@@ -86,16 +141,36 @@ export function App() {
               <Icon name="filePlus" />
               Open files
             </button>
+            <span class="mx-1 h-5 w-px bg-border" />
+            </Show>
+            <button class={btn.icon} aria-label="Power Rename" title="Power Rename: rename files or change a tag with rules" aria-pressed={app.panel() === "rename" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "rename" ? null : "rename"))}>
+              <Icon name="rename" />
+            </button>
+            <CoverMenu />
+            <button class={btn.icon} aria-label="Log" title="Log: results of each operation, with the files that failed" aria-pressed={app.panel() === "log" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "log" ? null : "log"))}>
+              <Icon name="log" />
+            </button>
+            <button class={btn.icon} aria-label="History" title="History of saved changes" aria-pressed={app.panel() === "history" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "history" ? null : "history"))}>
+              <Icon name="history" />
+            </button>
+            <button class={btn.icon} aria-label="Settings" title="Settings" aria-pressed={app.panel() === "settings" ? "true" : "false"} onClick={() => app.setPanel((p) => (p === "settings" ? null : "settings"))}>
+              <Icon name="settings" />
+            </button>
+            <button class={btn.icon} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" onClick={() => setShortcuts(true)}>
+              <Icon name="keyboard" />
+            </button>
           </div>
         </header>
 
+        <Show when={hasRows()}>
         <div class="flex items-center gap-2 border-b px-5 py-2.5">
           <label class="relative flex-1">
             <Icon name="search" class="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <input
               ref={filterInput}
               type="search"
-              placeholder={`Filter visible columns… (${mod}F)`}
+              value={app.query()}
+              placeholder={`Filter tracks… (${mod}F)`}
               aria-label="Filter rows"
               class="h-8 w-full rounded-md border bg-card pr-3 pl-8 outline-none placeholder:text-muted-foreground focus:border-primary/70 focus:ring-2 focus:ring-primary/30"
               onInput={(e) => {
@@ -105,8 +180,30 @@ export function App() {
               }}
             />
           </label>
+          <QuickFilterBar />
           <ColumnMenu />
+          <span class="mx-1 h-5 w-px bg-border" />
+          <button class={btn.icon} aria-label="Undo edit" title={`Undo edit (${mod}Z)`} disabled={app.history().undo.length === 0 || app.isWriting()} onClick={() => app.undo()}>
+            <Icon name="undo" />
+          </button>
+          <button class={btn.icon} aria-label="Redo edit" title={`Redo edit (${mod}${shift}Z)`} disabled={app.history().redo.length === 0 || app.isWriting()} onClick={() => app.redo()}>
+            <Icon name="redo" />
+          </button>
+          <button class={btn.ghost} disabled={!selectionHasEdits() || app.isWriting()} onClick={() => app.revertSelected()} title="Discard the unsaved edits of the selected rows">
+            Revert
+          </button>
+          <button class={btn.outline} disabled={!selectionHasEdits() || app.isBusy()} onClick={() => void app.save(true)} title="Save the edits of the selected rows">
+            Save selected
+          </button>
+          <button class={btn.primary} disabled={app.unsaved() === 0 || app.isBusy()} onClick={() => void app.save(false)} title={`Save all edits (${mod}S)`}>
+            <Icon name="save" />
+            Save
+            <Show when={app.unsaved() > 0}>
+              <span class="rounded-full bg-primary-foreground/20 px-1.5 text-[11px] leading-4 tabular-nums">{app.unsaved()}</span>
+            </Show>
+          </button>
         </div>
+        </Show>
 
         <div class="flex min-h-0 flex-1">
           <main class="relative min-w-0 flex-1">
@@ -120,10 +217,33 @@ export function App() {
               </div>
             </Show>
           </main>
-          <Show when={app.panel() === "errors"}>
-            <ErrorPanel />
+          <Show when={app.panel() === "log"}>
+            <LogPanel />
+          </Show>
+          <Show when={app.panel() === "history"}>
+            <HistoryPanel />
+          </Show>
+          <Show when={app.panel() === "rename"}>
+            <RenamePanel />
+          </Show>
+          <Show when={app.panel() === "cover"}>
+            <CoverPanel />
+          </Show>
+          <Show when={app.panel() === "settings"}>
+            <SettingsPanel />
+          </Show>
+          <Show when={!app.panel() && app.selectedInView().length >= 2}>
+            <BatchPanel />
           </Show>
         </div>
+
+        {/* Keyed: a new row gets a new preview, so its size and format are read again. */}
+        <Show when={app.coverPreview()} keyed>
+          {(id) => <CoverPreview id={id} />}
+        </Show>
+        <Show when={shortcuts()}>
+          <ShortcutsOverlay onClose={() => setShortcuts(false)} />
+        </Show>
 
         <footer class="flex h-8 items-center gap-4 border-t bg-card px-5 text-xs text-muted-foreground">
           <span>
@@ -137,24 +257,43 @@ export function App() {
           <span>
             <span class="text-foreground">{app.selectedInView().length}</span> selected
           </span>
+          <Show when={app.unsaved() > 0}>
+            <span class="text-warning">
+              <span class="font-medium">{app.unsaved()}</span> unsaved
+            </span>
+          </Show>
+          <Show when={app.failedRows() > 0}>
+            <span class="flex items-center gap-1 text-destructive" title="Rows that failed to save. Hover a row to see why.">
+              <Icon name="alert" class="size-3.5" />
+              {app.failedRows()} failed
+            </span>
+          </Show>
+          <Show when={app.changedOnDisk().length > 0}>
+            <button class="flex items-center gap-1 rounded px-1.5 text-foreground hover:bg-accent" disabled={app.isBusy()} onClick={() => void app.reloadChanged()} title="Read the files that changed on disk again. Their unsaved edits are kept.">
+              <Icon name="refresh" class="size-3.5" />
+              Reload {app.changedOnDisk().length} changed
+            </button>
+          </Show>
           <Show when={app.progress()}>
             {(p) => (
               <span class="flex items-center gap-2">
-                {p().total || !p().found ? `Importing ${p().done} / ${p().total}` : `Scanning… ${p().found} files found`}
+                {p().total || !p().found ? `${p().label} ${p().done} / ${p().total}` : `Scanning… ${p().found} files found`}
                 <span class="h-1 w-32 overflow-hidden rounded-full bg-muted">
                   <span class="block h-full bg-primary" style={{ width: `${p().total ? (100 * p().done) / p().total : 0}%` }} />
                 </span>
-                <button class="rounded px-1.5 text-foreground hover:bg-accent" onClick={() => void app.cancelImport()}>
-                  Cancel
-                </button>
+                <Show when={p().label !== "Undoing"}>
+                  <button class="rounded px-1.5 text-foreground hover:bg-accent" onClick={() => void app.cancelTask()}>
+                    Cancel
+                  </button>
+                </Show>
               </span>
             )}
           </Show>
           <span class="ml-auto truncate">{app.message()}</span>
-          <Show when={app.errors().length > 0}>
-            <button class="flex items-center gap-1 rounded px-1.5 text-destructive hover:bg-accent" onClick={() => app.setPanel("errors")}>
+          <Show when={logFailures() > 0}>
+            <button class="flex items-center gap-1 rounded px-1.5 text-destructive hover:bg-accent" title="Files that failed, listed in the log" onClick={() => app.setPanel("log")}>
               <Icon name="alert" class="size-3.5" />
-              {app.errors().length} {app.errors().length === 1 ? "error" : "errors"}
+              {logFailures()} {logFailures() === 1 ? "error" : "errors"}
             </button>
           </Show>
         </footer>
@@ -188,55 +327,581 @@ function EmptyState() {
   );
 }
 
-function ColumnMenu() {
-  const app = useContext(AppContext);
+/** A dropdown that closes on Escape (without closing the side panel) and on a click outside. */
+function Dropdown(props: { label: string; button: (open: boolean, toggle: () => void) => unknown; width: string; children: (close: () => void) => unknown }) {
   const [open, setOpen] = createSignal(false);
   return (
-    <div class="relative" onKeyDown={(e) => e.key === "Escape" && setOpen(false)}>
-      <button class={btn.outline} aria-expanded={open() ? "true" : "false"} aria-haspopup="true" onClick={() => setOpen((o) => !o)}>
-        <Icon name="columns" />
-        Columns
-      </button>
+    <div
+      class="relative"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && open()) {
+          e.stopPropagation();
+          setOpen(false);
+        }
+      }}
+    >
+      {props.button(open(), () => setOpen((o) => !o)) as never}
       <Show when={open()}>
         <div class="fixed inset-0 z-20" onClick={() => setOpen(false)} />
-        <div class="absolute right-0 z-30 mt-1 w-52 rounded-md border bg-popover p-1 shadow-lg">
-          <For each={COLUMNS}>
-            {(c) => (
-              <label class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-accent">
-                <input type="checkbox" class="accent-primary" checked={app.columnIds().includes(c.id)} onChange={() => app.toggleColumn(c.id)} />
-                {c.label}
-              </label>
-            )}
-          </For>
+        <div class={["absolute right-0 z-30 mt-1 rounded-md border bg-popover p-1 shadow-lg", props.width]} role="group" aria-label={props.label}>
+          {props.children(() => setOpen(false)) as never}
         </div>
       </Show>
     </div>
   );
 }
 
-function ErrorPanel() {
+function ColumnMenu() {
   const app = useContext(AppContext);
+  const hidden = () => COLUMNS.filter((c) => !app.columnIds().includes(c.id));
+  const mini = "rounded p-0.5 text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/60 disabled:opacity-30";
   return (
-    <aside class="flex w-96 min-h-0 flex-col border-l bg-card">
-      <div class="flex items-center justify-between border-b px-5 py-3">
-        <h2 class="text-base font-semibold">Import errors</h2>
-        <button class="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Close panel" title="Close (Esc)" onClick={() => app.setPanel(null)}>
+    <Dropdown
+      label="Columns"
+      width="w-64"
+      button={(open, toggle) => (
+        <button class={btn.outline} aria-expanded={open ? "true" : "false"} aria-haspopup="true" onClick={toggle}>
+          <Icon name="columns" />
+          Columns
+        </button>
+      )}
+    >
+      {() => (
+        <>
+          <p class="px-2 pt-1 pb-1.5 text-[11px] text-muted-foreground">Shown, in order. Drag headers or use the arrows to move them.</p>
+          <For each={app.columnIds()}>
+            {(id, i) => (
+              <div class="flex items-center gap-1 rounded px-2 py-1 hover:bg-accent">
+                <label class="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                  <input type="checkbox" class="accent-primary" checked disabled={app.columnIds().length === 1} onChange={() => app.toggleColumn(id)} />
+                  <span class="truncate">{COLUMN_BY_ID[id].label}</span>
+                </label>
+                <button class={mini} aria-label={`Move ${COLUMN_BY_ID[id].label} left`} disabled={i() === 0} onClick={() => app.moveColumn(id, i() - 1)}>
+                  <Icon name="chevronUp" class="size-3.5" />
+                </button>
+                <button class={mini} aria-label={`Move ${COLUMN_BY_ID[id].label} right`} disabled={i() === app.columnIds().length - 1} onClick={() => app.moveColumn(id, i() + 1)}>
+                  <Icon name="chevronDown" class="size-3.5" />
+                </button>
+              </div>
+            )}
+          </For>
+          <Show when={hidden().length > 0}>
+            <div class="my-1 border-t" />
+            <For each={hidden()}>
+              {(c) => (
+                <label class="flex cursor-pointer items-center gap-2 rounded px-2 py-1 hover:bg-accent">
+                  <input type="checkbox" class="accent-primary" checked={false} onChange={() => app.toggleColumn(c.id)} />
+                  <span class="text-muted-foreground">{c.label}</span>
+                </label>
+              )}
+            </For>
+          </Show>
+          <div class="my-1 border-t" />
+          <button class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent" onClick={() => app.resetColumns()}>
+            <Icon name="refresh" />
+            Reset columns
+          </button>
+        </>
+      )}
+    </Dropdown>
+  );
+}
+
+/** Quick filters: combine with each other and with the text filter. */
+function QuickFilterBar() {
+  const app = useContext(AppContext);
+  const toggle = "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 whitespace-nowrap outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary/60 aria-pressed:border-primary/60 aria-pressed:bg-primary/15 aria-pressed:text-primary";
+  const missing = () => app.quick().missing;
+  const setMissing = (f: MissingField, on: boolean) =>
+    app.setQuick((q) => ({ ...q, missing: on ? [...q.missing, f] : q.missing.filter((x) => x !== f) }));
+  return (
+    <div class="flex items-center gap-1.5" role="group" aria-label="Quick filters">
+      <Dropdown
+        label="Missing"
+        width="w-48"
+        button={(open, t) => (
+          <button class={toggle} aria-pressed={missing().length ? "true" : "false"} aria-expanded={open ? "true" : "false"} aria-haspopup="true" title="Show only files missing the cover or a tag" onClick={t}>
+            {missing().length ? `Missing: ${missing().length === 1 ? MISSING_FIELDS.find((m) => m.field === missing()[0])!.label : missing().length}` : "Missing…"}
+            <Icon name="chevronDown" class="size-3.5" />
+          </button>
+        )}
+      >
+        {() => (
+          <>
+            <p class="px-2 pt-1 pb-1.5 text-[11px] text-muted-foreground">Files missing any of:</p>
+            <For each={MISSING_FIELDS}>
+              {(m) => (
+                <label class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-accent">
+                  <input type="checkbox" class="accent-primary" checked={missing().includes(m.field)} onChange={(e) => setMissing(m.field, e.currentTarget.checked)} />
+                  {m.label}
+                </label>
+              )}
+            </For>
+          </>
+        )}
+      </Dropdown>
+      <button class={toggle} aria-pressed={app.quick().unsaved ? "true" : "false"} title="Show only files with unsaved edits" onClick={() => app.setQuick((q) => ({ ...q, unsaved: !q.unsaved }))}>
+        Unsaved
+      </button>
+      <Show when={quickFilterCount(app.quick()) > 0}>
+        <button class={btn.icon} aria-label="Clear quick filters" title="Clear quick filters" onClick={() => app.setQuick(NO_QUICK_FILTERS)}>
           <Icon name="x" />
         </button>
+      </Show>
+    </div>
+  );
+}
+
+/** Cover actions on the selected rows. */
+function CoverMenu() {
+  const app = useContext(AppContext);
+  const [open, setOpen] = createSignal(false);
+  const none = () => app.selectedInView().length === 0;
+  const item = "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent disabled:pointer-events-none disabled:opacity-40";
+  const run = (f: () => void) => {
+    setOpen(false);
+    f();
+  };
+  return (
+    <div
+      class="relative"
+      onKeyDown={(e) => {
+        // Escape closes the open menu only, not the side panel too.
+        if (e.key === "Escape" && open()) {
+          e.stopPropagation();
+          setOpen(false);
+        }
+      }}
+    >
+      <button
+        class={btn.icon}
+        aria-label="Cover"
+        title="Cover art for the selected files"
+        aria-haspopup="true"
+        aria-expanded={open() ? "true" : "false"}
+        aria-pressed={app.panel() === "cover" ? "true" : "false"}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <Icon name="image" />
+      </button>
+      <Show when={open()}>
+        <div class="fixed inset-0 z-20" onClick={() => setOpen(false)} />
+        <div class="absolute right-0 z-30 mt-1 w-56 rounded-md border bg-popover p-1 shadow-lg" role="menu">
+          <button role="menuitem" class={item} disabled={none()} onClick={() => run(() => app.setPanel("cover"))}>
+            <Icon name="search" />
+            Find cover…
+          </button>
+          <button role="menuitem" class={item} disabled={none() || app.isBusy()} onClick={() => run(() => void app.setCoverFromFile())}>
+            <Icon name="filePlus" />
+            Set cover from file…
+          </button>
+          <button role="menuitem" class={item} disabled={none() || app.isBusy()} onClick={() => run(() => void app.removeCover())}>
+            <Icon name="x" />
+            Remove cover…
+          </button>
+          <Show when={none()}>
+            <p class="px-2 py-1 text-xs text-muted-foreground">Select files first.</p>
+          </Show>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+/** Copies text; falls back to a hidden text area where the clipboard API is refused. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  }
+}
+
+/** Every finished operation of this session, newest first, with the files that failed. */
+function LogPanel() {
+  const app = useContext(AppContext);
+  return (
+    <PanelShell title="Log" onClose={() => app.setPanel(null)} wide>
+      <div class="flex items-center gap-2 border-b px-5 py-2 text-xs text-muted-foreground">
+        <span class="flex-1">Results of this session's operations, newest first.</span>
+        <button class={btn.ghost} disabled={app.log().length === 0} onClick={() => app.clearLog()}>
+          Clear
+        </button>
       </div>
-      <p class="border-b px-5 py-2 text-xs text-muted-foreground">
-        {app.errors().length} {app.errors().length === 1 ? "file was" : "files were"} not added. They stay untouched on disk.
-      </p>
-      <ul class="min-h-0 flex-1 overflow-auto">
-        <For each={app.errors()}>
-          {(e) => (
-            <li class="border-b px-5 py-2">
-              <div class="text-xs break-all">{e.path}</div>
-              <div class="mt-0.5 text-xs text-destructive">{e.reason}</div>
+      <Show when={app.log().length > 0} fallback={<p class="px-5 py-10 text-center text-muted-foreground">Nothing has run yet.</p>}>
+        <ul class="min-h-0 flex-1 overflow-auto">
+          <For each={app.log()}>{(e) => <LogItem entry={e} />}</For>
+        </ul>
+      </Show>
+    </PanelShell>
+  );
+}
+
+const SHOWN_FAILURES = 100;
+
+function LogItem(props: { entry: LogEntry }) {
+  const [copied, setCopied] = createSignal(false);
+  const [all, setAll] = createSignal(false);
+  const failures = () => (all() ? props.entry.failures : props.entry.failures.slice(0, SHOWN_FAILURES));
+  return (
+    <li class="border-b px-5 py-2.5">
+      <div class="flex items-start gap-2">
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-2">
+            <span class="font-medium">{props.entry.label}</span>
+            <span class="text-xs text-muted-foreground">{new Date(props.entry.time).toLocaleTimeString()}</span>
+          </div>
+          <div class={["mt-0.5 text-xs", props.entry.failures.length ? "text-destructive" : "text-muted-foreground"]}>{props.entry.text}</div>
+        </div>
+        <button
+          class={btn.ghost}
+          title="Copy the result and every failure as text"
+          onClick={() =>
+            void copyText(logDetails(props.entry)).then((ok) => {
+              setCopied(ok);
+              setTimeout(() => setCopied(false), 1500);
+            })
+          }
+        >
+          <Icon name={copied() ? "check" : "copy"} />
+          {copied() ? "Copied" : "Copy details"}
+        </button>
+      </div>
+      <Show when={props.entry.failures.length > 0}>
+        <ul class="mt-2 space-y-1.5 rounded-md border bg-background px-3 py-2">
+          <For each={failures()}>
+            {(f) => (
+              <li>
+                <div class="text-xs break-all">{f.path}</div>
+                <div class="text-xs text-destructive">{f.message}</div>
+              </li>
+            )}
+          </For>
+          <Show when={!all() && props.entry.failures.length > SHOWN_FAILURES}>
+            <li>
+              <button class="text-xs text-primary hover:underline" onClick={() => setAll(true)}>
+                Show all {props.entry.failures.length}
+              </button>
             </li>
-          )}
-        </For>
-      </ul>
-    </aside>
+          </Show>
+        </ul>
+      </Show>
+    </li>
+  );
+}
+
+const BATCH_FIELDS: Field[] = ["title", "artists", "album", "album_artist", "date", "genres", "track_no", "track_total", "disc_no", "disc_total"];
+
+/** Edits every selected row at once. Only fields the user changes are applied, as one undo step. */
+function BatchPanel() {
+  const app = useContext(AppContext);
+  const rows = createMemo(() => app.selectedInView().flatMap((id) => app.byId().get(id) ?? []));
+  const [drafts, setDrafts] = createSignal<Partial<Record<Field, string>>>({});
+  // A new selection starts from its own values. The key ignores view updates with the same rows.
+  const key = createMemo(() => app.selectedInView().join(","));
+  createEffect(
+    () => key(),
+    () => void setDrafts({}),
+  );
+  /** Each field's shared value, or null when the rows differ: one pass over the rows for all fields. */
+  const sharedValues = createMemo(() => {
+    const rs = rows();
+    const out = {} as Record<Field, string | null>;
+    for (const f of BATCH_FIELDS) {
+      if (!rs.length) {
+        out[f] = "";
+        continue;
+      }
+      const first: Value = current(rs[0], app.pending, f);
+      out[f] = rs.every((t) => sameValue(current(t, app.pending, f), first)) ? displayValue(first) : null;
+    }
+    return out;
+  });
+  const shared = (f: Field) => sharedValues()[f];
+  const errors = createMemo(() => {
+    const out: Partial<Record<Field, string>> = {};
+    for (const [f, text] of Object.entries(drafts())) {
+      const p = parseValue(f as Field, text!);
+      if ("error" in p) out[f as Field] = p.error;
+    }
+    return out;
+  });
+  const changed = () => Object.keys(drafts()).length;
+  const canApply = () => changed() > 0 && Object.keys(errors()).length === 0 && !app.isWriting();
+  const apply = (e?: Event) => {
+    e?.preventDefault();
+    if (!canApply()) return;
+    const values: Partial<Record<Field, Value>> = {};
+    for (const [f, text] of Object.entries(drafts())) {
+      const p = parseValue(f as Field, text!);
+      if (!("error" in p)) values[f as Field] = p.value;
+    }
+    app.edit(app.selectedInView(), values);
+    setDrafts({});
+  };
+  return (
+    <PanelShell title={`Edit ${rows().length} files`}>
+      <form class="flex min-h-0 flex-1 flex-col" onSubmit={apply} novalidate>
+        <div class="min-h-0 flex-1 space-y-3 overflow-auto px-5 py-4">
+          <p class="text-xs text-muted-foreground">Only the fields you change are applied, to every selected file. Lists are separated by “;”.</p>
+          <For each={BATCH_FIELDS}>
+            {(f) => (
+              <label class="block">
+                <span class="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+                  {FIELD_LABELS[f]}
+                  <Show when={f in drafts()}>
+                    <span class="size-1.5 rounded-full bg-warning" title="Changed" />
+                  </Show>
+                </span>
+                <input
+                  value={drafts()[f] ?? shared(f) ?? ""}
+                  placeholder={shared(f) === null ? "(multiple values)" : ""}
+                  inputmode={f.endsWith("_no") || f.endsWith("_total") ? "numeric" : undefined}
+                  aria-invalid={errors()[f] ? "true" : "false"}
+                  disabled={app.isWriting()}
+                  class={[
+                    "h-8 w-full rounded-md border bg-background px-2.5 outline-none placeholder:text-muted-foreground placeholder:italic focus:ring-2",
+                    errors()[f] ? "border-destructive focus:ring-destructive/30" : "focus:border-primary/70 focus:ring-primary/30",
+                  ]}
+                  onInput={(e) => {
+                    const v = e.currentTarget.value;
+                    setDrafts((d) => ({ ...d, [f]: v }));
+                  }}
+                />
+                <Show when={errors()[f]}>
+                  <span role="alert" class="mt-1 block text-xs text-destructive">{errors()[f]}</span>
+                </Show>
+              </label>
+            )}
+          </For>
+        </div>
+        <div class="flex items-center justify-end gap-2 border-t px-5 py-3">
+          <button type="button" class={btn.ghost} disabled={changed() === 0} onClick={() => setDrafts({})}>
+            Reset
+          </button>
+          <button type="submit" class={btn.primary} disabled={!canApply()}>
+            Apply to {rows().length} files
+          </button>
+        </div>
+      </form>
+    </PanelShell>
+  );
+}
+
+function HistoryPanel() {
+  const app = useContext(AppContext);
+  onSettled(() => void app.refreshHistory());
+  return (
+    <PanelShell title="History" onClose={() => app.setPanel(null)}>
+      <p class="border-b px-5 py-2 text-xs text-muted-foreground">
+        Saves and renames in this session, newest first. Only the newest can be undone. Files changed since are skipped.
+      </p>
+      <Show when={app.operations().length > 0} fallback={<p class="px-5 py-10 text-center text-muted-foreground">Nothing saved yet.</p>}>
+        <ul class="min-h-0 flex-1 overflow-auto">
+          <For each={app.operations()}>
+            {(op, i) => (
+              <li class="flex items-center gap-3 border-b px-5 py-2.5">
+                <div class="min-w-0 flex-1">
+                  <div class="truncate">{op.label}</div>
+                  <div class="text-xs text-muted-foreground">{new Date(op.time_ms).toLocaleTimeString()}</div>
+                </div>
+                <Show when={i() === 0}>
+                  <button class={btn.outline} disabled={app.isBusy()} onClick={() => void app.undoOperation(op.id)}>
+                    <Icon name="undo" />
+                    Undo
+                  </button>
+                </Show>
+              </li>
+            )}
+          </For>
+        </ul>
+      </Show>
+    </PanelShell>
+  );
+}
+
+function SettingsPanel() {
+  const app = useContext(AppContext);
+  return (
+    <PanelShell title="Settings" onClose={() => app.setPanel(null)}>
+      <div class="min-h-0 flex-1 overflow-auto px-5 py-4">
+        <section class="mb-5 flex gap-4 border-b pb-4">
+          <label class="block flex-1 text-xs text-muted-foreground">
+            Theme
+            <select class="mt-1 h-8 w-full rounded-md border bg-background px-2 text-foreground outline-none focus:ring-2 focus:ring-primary/30" value={app.theme()} onChange={(e) => app.setTheme(e.currentTarget.value as Theme)}>
+              <option value="system">Follow the system</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+          <label class="block flex-1 text-xs text-muted-foreground">
+            Row density
+            <select class="mt-1 h-8 w-full rounded-md border bg-background px-2 text-foreground outline-none focus:ring-2 focus:ring-primary/30" value={app.density()} onChange={(e) => app.setDensity(e.currentTarget.value as Density)}>
+              <option value="compact">Compact</option>
+              <option value="comfortable">Comfortable</option>
+            </select>
+          </label>
+        </section>
+        <label class="flex cursor-pointer items-start gap-3">
+          <input type="checkbox" class="mt-0.5 accent-primary" checked={app.safeMode()} onChange={(e) => app.setSafeMode(e.currentTarget.checked)} />
+          <span>
+            <span class="block font-medium">Safe mode</span>
+            <span class="mt-0.5 block text-xs text-muted-foreground">
+              Write each file to a temporary copy in the same folder, then replace the original. Slower; protects a file if the
+              app stops mid-write.
+            </span>
+          </span>
+        </label>
+        <CoverSettings />
+        <label class="mt-4 flex cursor-pointer items-start gap-3">
+          <input type="checkbox" class="mt-0.5 accent-primary" checked={app.portableWarnings()} onChange={(e) => app.setPortableWarnings(e.currentTarget.checked)} />
+          <span>
+            <span class="block font-medium">Warn about names USB drives reject</span>
+            <span class="mt-0.5 block text-xs text-muted-foreground">
+              Power Rename flags names with \ : * ? " &lt; &gt; | or a trailing dot or space, which exFAT, FAT and Windows shares
+              refuse. The warning never blocks a rename.
+            </span>
+          </span>
+        </label>
+      </div>
+    </PanelShell>
+  );
+}
+
+/** Cover embedding settings. A value applies once it is valid. */
+function CoverSettings() {
+  const app = useContext(AppContext);
+  const [size, setSize] = createSignal(() => String(app.coverMaxDim()));
+  const [quality, setQuality] = createSignal(() => String(app.coverQuality()));
+  const sizeError = createMemo(() => {
+    const p = parseMaxDim(size());
+    return "error" in p ? p.error : null;
+  });
+  const qualityError = createMemo(() => {
+    const p = parseQuality(quality());
+    return "error" in p ? p.error : null;
+  });
+  const field = (bad: boolean) => [
+    "mt-1 h-8 w-28 rounded-md border bg-background px-2.5 tabular-nums outline-none focus:ring-2",
+    bad ? "border-destructive focus:ring-destructive/30" : "focus:border-primary/70 focus:ring-primary/30",
+  ];
+  return (
+    <section class="mt-5 border-t pt-4">
+      <h3 class="font-medium">Cover search</h3>
+      <p class="mt-0.5 text-xs text-muted-foreground">Covers come from MusicBrainz and the Cover Art Archive. The network is used only when you search.</p>
+      <h3 class="mt-4 font-medium">Embedded covers</h3>
+      <div class="mt-2 flex items-start gap-4">
+        <label class="block flex-1 text-xs text-muted-foreground">
+          Largest side (px)
+          <input
+            inputmode="numeric"
+            value={size()}
+            aria-invalid={sizeError() ? "true" : "false"}
+            class={field(!!sizeError())}
+            onInput={(e) => {
+              const v = e.currentTarget.value;
+              setSize(v);
+              const p = parseMaxDim(v);
+              if (!("error" in p)) app.setCoverMaxDim(p.value);
+            }}
+          />
+          <Show when={sizeError()}>
+            <span role="alert" class="mt-1 block text-destructive">{sizeError()} {app.coverMaxDim()} is used until then.</span>
+          </Show>
+        </label>
+        <label class="block flex-1 text-xs text-muted-foreground">
+          JPEG quality
+          <input
+            inputmode="numeric"
+            value={quality()}
+            aria-invalid={qualityError() ? "true" : "false"}
+            class={field(!!qualityError())}
+            onInput={(e) => {
+              const v = e.currentTarget.value;
+              setQuality(v);
+              const p = parseQuality(v);
+              if (!("error" in p)) app.setCoverQuality(p.value);
+            }}
+          />
+          <Show when={qualityError()}>
+            <span role="alert" class="mt-1 block text-destructive">{qualityError()} {app.coverQuality()} is used until then.</span>
+          </Show>
+        </label>
+      </div>
+      <p class="mt-2 text-xs text-muted-foreground">A JPEG or PNG within the size is embedded as is; anything else is resized and saved as JPEG.</p>
+    </section>
+  );
+}
+
+const SHORTCUTS: [string, string][] = [
+  [`${mod}O`, "Open files"],
+  [`${mod}S`, "Save all edits (commits an open cell editor first)"],
+  [`${mod}Z`, "Undo edit"],
+  [`${mod}${shift}Z`, "Redo edit"],
+  [`${mod}F`, "Focus the filter"],
+  [`${mod}A`, "Select all rows in view"],
+  ["↑ ↓  PgUp PgDn  Home End", `Move the row cursor (${shift.replace("+", "")} extends the selection)`],
+  ["Space", "Add or remove the cursor row from the selection"],
+  ["F2 or Enter", "Edit the active cell"],
+  [`Tab / ${shift}Tab`, "In a cell editor: commit and move to the next / previous cell"],
+  [`${shift}Enter`, "Show the cursor row's cover"],
+  ["Enter or Space on a header", "Sort by that column"],
+  [`${alt}← ${alt}→ on a header`, "Make the column narrower / wider"],
+  [`${alt}${shift}← ${alt}${shift}→ on a header`, "Move the column"],
+  ["Esc", "Cancel the edit, close a menu, the preview or the side panel"],
+  [`? or ${mod}/`, "Show this list"],
+];
+
+function ShortcutsOverlay(props: { onClose: () => void }) {
+  let close!: HTMLButtonElement;
+  onSettled(() => {
+    const before = document.activeElement as HTMLElement | null;
+    close.focus();
+    return () => before?.focus();
+  });
+  return (
+    <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-8" onClick={() => props.onClose()}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="shortcuts-title"
+        class="flex max-h-full w-[36rem] flex-col overflow-hidden rounded-lg border bg-card shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          // The close button is the only control: Tab stays on it rather than leaving the dialog.
+          if (e.key === "Tab") {
+            e.preventDefault();
+            close.focus();
+          }
+        }}
+      >
+        <div class="flex items-center justify-between border-b px-5 py-3">
+          <h2 id="shortcuts-title" class="text-base font-semibold">Keyboard shortcuts</h2>
+          <button ref={close} class="rounded p-1 text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/60" aria-label="Close" title="Close (Esc)" onClick={() => props.onClose()}>
+            <Icon name="x" />
+          </button>
+        </div>
+        <dl class="min-h-0 overflow-auto px-5 py-3 text-xs">
+          <For each={SHORTCUTS}>
+            {([keys, what]) => (
+              <div class="flex gap-4 border-b border-border/50 py-1.5 last:border-0">
+                <dt class="w-52 shrink-0 font-medium text-foreground">{keys}</dt>
+                <dd class="text-muted-foreground">{what}</dd>
+              </div>
+            )}
+          </For>
+        </dl>
+        <p class="border-t px-5 py-2.5 text-xs text-muted-foreground">Tab moves through every button and field; menus open with Enter and close with Esc.</p>
+      </div>
+    </div>
   );
 }

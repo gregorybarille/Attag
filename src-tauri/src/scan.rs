@@ -20,8 +20,11 @@ fn is_hidden(name: &OsStr) -> bool {
 }
 
 /// Expands files and folders into supported audio files, recursively.
-/// Skips hidden entries, never follows symlinks, and drops paths in `known`
-/// or seen earlier in this call. Unreadable entries are returned as errors.
+/// Skips hidden entries, never follows symlinks (a dropped one is reported),
+/// and drops paths in `known` or seen earlier in this call. Each input is
+/// resolved to its real path first, so one file reached by two spellings
+/// (`a/../a`, `/tmp` and `/private/tmp`) gives one row.
+/// shortcut: hard links still give one row per name; compare (dev, inode) if that matters. Unreadable entries are returned as errors.
 /// Stops early when `cancel` is set; `on_found` gets the running count of new files.
 pub fn collect(
     inputs: &[PathBuf],
@@ -33,6 +36,15 @@ pub fn collect(
     let mut paths = Vec::new();
     let mut errors = Vec::new();
     for input in inputs {
+        if std::fs::symlink_metadata(input).is_ok_and(|m| m.file_type().is_symlink()) {
+            errors.push(ImportError {
+                path: input.display().to_string(),
+                reason: "Not opened: symbolic links are not followed.".into(),
+            });
+            continue;
+        }
+        // A missing input keeps its name, so the walk reports it.
+        let input = &std::fs::canonicalize(input).unwrap_or_else(|_| input.clone());
         let walk = WalkDir::new(input)
             .follow_links(false)
             .follow_root_links(false)
