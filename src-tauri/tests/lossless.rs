@@ -321,20 +321,41 @@ fn clearing_an_id3_number_does_not_leave_a_zero() {
 }
 
 #[test]
-fn an_id3_total_set_alone_is_kept() {
+fn an_id3_total_without_a_number_is_refused() {
     let dir = TempDir::new();
-    let p = dir.copy("sample.mp3", "x.mp3");
-    write::save(&p, &[FieldEdit::TrackNo(None)], false).unwrap();
-    write::save(
-        &p,
-        &[
+    for (fixture, name) in [
+        ("sample.mp3", "x.mp3"),
+        ("sample.wav", "x.wav"),
+        ("sample.aiff", "x.aiff"),
+    ] {
+        let p = dir.copy(fixture, name);
+        write::save(
+            &p,
+            &[FieldEdit::TrackNo(None), FieldEdit::DiscNo(None)],
+            false,
+        )
+        .unwrap();
+        let before = std::fs::read(&p).unwrap();
+        // "0/12" would read back as track 0: refused, the file is untouched.
+        for edit in [
             FieldEdit::TrackTotal(Some(12)),
             FieldEdit::DiscTotal(Some(2)),
-        ],
-        false,
-    )
-    .unwrap();
-    let t = read_track(&p).unwrap();
-    // ID3v2 stores it as "0/12": the total survives, the number reads 0 (ARCHITECTURE.md, Track and disc totals).
-    assert_eq!((t.track_total, t.disc_total), (Some(12), Some(2)));
+        ] {
+            let err = write::save(&p, &[edit], false).unwrap_err();
+            assert!(
+                matches!(err, write::WriteError::TotalWithoutNumber),
+                "{name}: {err}"
+            );
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), before, "{name}");
+        // With its number in the same save, a total is written.
+        write::save(
+            &p,
+            &[FieldEdit::TrackNo(Some(3)), FieldEdit::TrackTotal(Some(12))],
+            false,
+        )
+        .unwrap();
+        let t = read_track(&p).unwrap();
+        assert_eq!((t.track_no, t.track_total), (Some(3), Some(12)), "{name}");
+    }
 }

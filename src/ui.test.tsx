@@ -790,3 +790,40 @@ describe("keyboard and recovery paths", () => {
     expect(cell(1, "Cover").querySelector("img")).toBeTruthy();
   });
 });
+
+describe("totals in MP3, WAV and AIFF", () => {
+  const batchField = (label: string) =>
+    [...root.querySelectorAll("label")].find((l) => l.querySelector("span")?.textContent?.trim() === label)!.querySelector("input")!;
+
+  it("refuses a total with no number in the batch panel, until the number is set too", async () => {
+    await load([track(1, "A")]);
+    row(1).click();
+    await settle();
+    button("Edit tags")!.click();
+    await settle();
+    type(batchField("Track total"), "12");
+    await settle();
+    expect(batchField("Track total").closest("label")!.textContent).toMatch(/Set the track number first/);
+    expect(button("Apply to 1 file")!.disabled).toBe(true);
+    type(batchField("Track"), "3");
+    await settle();
+    expect(root.querySelector('[role=alert]')).toBeNull();
+    expect(button("Apply to 1 file")!.disabled).toBe(false);
+  });
+
+  it("clears the total with the number, says so while editing, and saves both", async () => {
+    await load([{ ...track(1, "A"), track_no: 3, track_total: 12 }]);
+    cell(1, "Track number").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await settle();
+    const input = cell(1, "Track number").querySelector("input")!;
+    type(input, "");
+    await settle();
+    expect(cell(1, "Track number").querySelector("[role=status]")?.textContent).toMatch(/total is cleared too/);
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle();
+    button("Save2")!.click();
+    await settle(50);
+    const sent = calls.find((c) => c.cmd === "save_tags")!.args.items as SaveItem[];
+    expect(sent[0].edits).toEqual(expect.arrayContaining([{ field: "track_no", value: null }, { field: "track_total", value: null }]));
+  });
+});

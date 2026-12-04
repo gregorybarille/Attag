@@ -6,7 +6,7 @@ import { AppContext, createAppState, logDetails, type LogEntry } from "./state";
 import { COLUMNS, COLUMN_BY_ID } from "./lib/columns";
 import { MISSING_FIELDS, NO_QUICK_FILTERS, type MissingField } from "./lib/filter";
 import { MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, type Theme } from "./lib/settings";
-import { FIELD_LABELS, current, displayValue, parseValue, sameValue, type Field, type Value } from "./lib/edits";
+import { FIELD_LABELS, checkTotals, current, displayValue, parseValue, sameValue, type Field, type Value } from "./lib/edits";
 import { Icon } from "./icons";
 import { Table } from "./Table";
 import { PanelShell, btn } from "./ui";
@@ -763,25 +763,25 @@ function BatchPanel() {
     return out;
   });
   const shared = (f: Field) => sharedValues()[f];
-  const errors = createMemo(() => {
-    const out: Partial<Record<Field, string>> = {};
+  // Each changed field parsed, then checked together against the rows' totals (MP3, WAV and AIFF).
+  const checked = createMemo(() => {
+    const parse: Partial<Record<Field, string>> = {};
+    const values: Partial<Record<Field, Value>> = {};
     for (const [f, text] of Object.entries(drafts())) {
       const p = parseValue(f as Field, text!);
-      if ("error" in p) out[f as Field] = p.error;
+      if ("error" in p) parse[f as Field] = p.error;
+      else values[f as Field] = p.value;
     }
-    return out;
+    const totals = checkTotals(rows(), app.pending, values);
+    return { values, errors: { ...totals.errors, ...parse }, notes: totals.notes };
   });
+  const errors = () => checked().errors;
   const changed = () => Object.keys(drafts()).length;
   const canApply = () => changed() > 0 && Object.keys(errors()).length === 0 && !app.isWriting();
   const apply = (e?: Event) => {
     e?.preventDefault();
     if (!canApply()) return;
-    const values: Partial<Record<Field, Value>> = {};
-    for (const [f, text] of Object.entries(drafts())) {
-      const p = parseValue(f as Field, text!);
-      if (!("error" in p)) values[f as Field] = p.value;
-    }
-    app.edit(app.selectedInView(), values);
+    app.edit(app.selectedInView(), checked().values);
     setDrafts({});
   };
   return (
@@ -818,6 +818,9 @@ function BatchPanel() {
                 />
                 <Show when={errors()[f]}>
                   <span role="alert" class="mt-1 block text-xs text-destructive">{errors()[f]}</span>
+                </Show>
+                <Show when={!errors()[f] && checked().notes[f]}>
+                  <span role="status" class="mt-1 block text-xs text-muted-foreground">{checked().notes[f]}</span>
                 </Show>
               </label>
             )}

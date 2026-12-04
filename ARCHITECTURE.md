@@ -539,10 +539,15 @@ the window, which asks first; the app quits when the window is gone.
   stores do not react.
 - **Track and disc totals**: ID3v2 (`TRCK`, `TPOS`) and MP4 (`trkn`, `disk`)
   store the number and the total in one frame. A total without a number is
-  written by lofty as `0/total` and reads back as number 0, so a save that
-  clears the number of an ID3v2 file and leaves the total alone clears the
-  total too; a total the user sets with no number is kept as `0/total`. MP4
-  reads `0` back as no number and keeps the total.
+  written by lofty as `0/total` and reads back as number 0, so for MP3, WAV and
+  AIFF a total cannot stand alone. **Decision (owner, 2026-12-04):** clearing
+  the number clears the total too, as a visible pending edit (one undo step),
+  and the cell editor and batch panel say so under the field; a total set on
+  a file with no number is refused under the field (`checkTotals` in
+  `lib/edits.ts`), and Rust refuses it too (`WriteError::TotalWithoutNumber`)
+  rather than write `0/total`. MP4 reads `0` back as no number and keeps the
+  total; FLAC and Ogg store it separately. A number typed as 0 is a number:
+  `0/12` stays possible on purpose.
 - **ID3v2 frame order** after a write is not stable between two identical
   writes (lofty); the order has no meaning in ID3v2. Tests compare tags as
   frame lists sorted by key (stable, so the order of values within one key

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Track } from "../types";
 import {
-  applyChanges, current, forgetRows, makeChanges, parseValue, record, redoStep, revertChanges, undoStep,
+  applyChanges, checkTotals, clearedTotals, current, forgetRows, makeChanges, parseValue, record, redoStep, revertChanges, undoStep,
   type History, type Pending,
 } from "./edits";
 
@@ -118,5 +118,33 @@ describe("parseValue", () => {
   it("text is trimmed and empty becomes null", () => {
     expect(parseValue("title", "  Hi  ")).toEqual({ value: "Hi" });
     expect(parseValue("album", "   ")).toEqual({ value: null });
+  });
+});
+
+describe("totals in MP3, WAV and AIFF", () => {
+  it("refuses a total on a row with no number, and accepts it with a number or in FLAC", () => {
+    const mp3 = track({});
+    expect(checkTotals([mp3], {}, { track_total: 12 }).errors.track_total).toMatch(/Set the track number first/);
+    expect(checkTotals([mp3], {}, { track_total: 12, track_no: 3 }).errors).toEqual({});
+    expect(checkTotals([mp3], { [mp3.id]: { track_no: 3 } }, { track_total: 12 }).errors).toEqual({});
+    expect(checkTotals([track({ format: "Flac" })], {}, { track_total: 12 }).errors).toEqual({});
+    // Clearing a total is always fine.
+    expect(checkTotals([mp3], {}, { track_total: null }).errors).toEqual({});
+  });
+
+  it("counts the files without a number in a batch", () => {
+    const rows = [track({ track_no: 1 }), track({}), track({ format: "Wav" }), track({ format: "M4a" })];
+    expect(checkTotals(rows, {}, { disc_total: 2 }).errors.disc_total).toMatch(/^3 of these files have no disc number/);
+    expect(checkTotals(rows, {}, { track_total: 9 }).errors.track_total).toMatch(/^2 of these files/);
+  });
+
+  it("notes and clears the total when a number is cleared", () => {
+    const mp3 = track({ track_no: 3, track_total: 12 });
+    const flac = track({ format: "Flac", track_no: 3, track_total: 12 });
+    expect(checkTotals([mp3], {}, { track_no: null }).notes.track_no).toMatch(/total is cleared too/);
+    expect(checkTotals([flac], {}, { track_no: null }).notes).toEqual({});
+    expect(checkTotals([mp3], {}, { track_no: null, track_total: null }).notes).toEqual({});
+    expect(clearedTotals([mp3, flac], {}, { track_no: null })).toEqual([{ id: mp3.id, field: "track_total", before: undefined, after: null }]);
+    expect(clearedTotals([mp3], {}, { track_no: 4 })).toEqual([]);
   });
 });

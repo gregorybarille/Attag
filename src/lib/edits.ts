@@ -138,3 +138,42 @@ export function parseValue(field: Field, text: string): { value: Value } | { err
   }
   return { value: t || null };
 }
+
+/** Number fields and their totals. */
+const TOTALS: [Field, Field][] = [["track_no", "track_total"], ["disc_no", "disc_total"]];
+/** MP3, WAV and AIFF keep the total in the number's frame ("3/12"): a total cannot stand alone. */
+const totalNeedsNumber = (t: Track) => t.format === "Mp3" || t.format === "Wav" || t.format === "Aiff";
+type Values = Partial<Record<Field, Value>>;
+
+/**
+ * What setting `values` on these rows does to their totals: an error on a total that would stand
+ * alone (refused, as Rust refuses it), a note on a number whose clearing clears the total too.
+ */
+export function checkTotals(rows: readonly Track[], pending: Pending, values: Values) {
+  const errors: Partial<Record<Field, string>> = {};
+  const notes: Partial<Record<Field, string>> = {};
+  for (const [no, total] of TOTALS) {
+    const label = no === "track_no" ? "track" : "disc";
+    const paired = rows.filter(totalNeedsNumber);
+    if (total in values && values[total] !== null) {
+      const n = paired.filter((t) => (no in values ? values[no] : current(t, pending, no)) === null).length;
+      if (n) {
+        errors[total] =
+          rows.length === 1
+            ? `Set the ${label} number first: MP3, WAV and AIFF store the total with the number.`
+            : `${n} of these files have no ${label} number. MP3, WAV and AIFF store the total with the number: set it too.`;
+      }
+    }
+    if (no in values && values[no] === null && !(total in values) && paired.some((t) => current(t, pending, total) !== null)) {
+      notes[no] = `The ${label} total is cleared too: MP3, WAV and AIFF cannot keep a total without a number.`;
+    }
+  }
+  return { errors, notes };
+}
+
+/** The total clears that go with clearing a number on MP3, WAV and AIFF rows (see `checkTotals`). */
+export function clearedTotals(rows: readonly Track[], pending: Pending, values: Values): Change[] {
+  return TOTALS.flatMap(([no, total]) =>
+    no in values && values[no] === null && !(total in values) ? makeChanges(rows.filter(totalNeedsNumber), pending, total, null) : [],
+  );
+}

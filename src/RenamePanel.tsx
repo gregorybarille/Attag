@@ -243,6 +243,9 @@ export function RenamePanel() {
               <select class={[field, fieldOk]} value={target()} onChange={(e) => chooseTarget(e.currentTarget.value as RenameTarget)}>
                 <For each={TARGETS}>{([id, label]) => <option value={id}>{label}</option>}</For>
               </select>
+              <Show when={target() === "track_no" || target() === "disc_no"}>
+                <span class="mt-1 block text-xs text-muted-foreground">A number cleared on MP3, WAV or AIFF clears its total too.</span>
+              </Show>
             </label>
             <label class="block">
               <span class={labelText}>Rule</span>

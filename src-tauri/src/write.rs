@@ -41,6 +41,8 @@ pub enum WriteError {
     Missing,
     #[error("Part of the tag could not be read, so saving would lose it: {0}")]
     Unreadable(String),
+    #[error("MP3, WAV and AIFF store the total with the number: set the number first.")]
+    TotalWithoutNumber,
     #[error("Unreadable picture: {0}")]
     Picture(#[from] lofty::picture::error::PictureParseError),
 }
@@ -164,10 +166,10 @@ impl PrimaryTag {
     /// Applies the field edits. ID3v2 and MP4 go through split and merge;
     /// Vorbis comments are edited directly, because lofty's Vorbis merge turns
     /// ENCODER into the vendor string, renames alias keys and reorders values.
-    fn edit(self, edits: &[FieldEdit]) -> Self {
+    fn edit(self, edits: &[FieldEdit]) -> Result<Self, WriteError> {
         let apply_all = |g: &mut Tag| edits.iter().for_each(|e| apply(g, e));
-        match self {
-            PrimaryTag::Id3v2(t) => PrimaryTag::Id3v2(edit_id3(t, edits)),
+        Ok(match self {
+            PrimaryTag::Id3v2(t) => PrimaryTag::Id3v2(edit_id3(t, edits)?),
             PrimaryTag::Ilst(mut t) => {
                 if edits.iter().any(|e| matches!(e, FieldEdit::Genres(_))) {
                     // A numeric genre would be read in place of the new one, or beside it.
@@ -179,7 +181,7 @@ impl PrimaryTag {
                 edit_vorbis(&mut t, edits);
                 PrimaryTag::Vorbis(t)
             }
-        }
+        })
     }
 
     /// The tag's pictures as stored (whole APIC frames, the covr atom, or Vorbis pictures).
@@ -290,7 +292,7 @@ fn id3_frames(edit: &FieldEdit) -> &'static [&'static str] {
 
 /// Sends only the frames of the edited fields through split and merge, so
 /// every other frame keeps its value and text encoding as stored.
-fn edit_id3(mut tag: Id3v2Tag, edits: &[FieldEdit]) -> Id3v2Tag {
+fn edit_id3(mut tag: Id3v2Tag, edits: &[FieldEdit]) -> Result<Id3v2Tag, WriteError> {
     let touched = |id: &str| edits.iter().any(|e| id3_frames(e).contains(&id));
     let mut part = Id3v2Tag::new();
     for f in (&tag).into_iter().filter(|f| touched(f.id_str())) {
@@ -302,10 +304,12 @@ fn edit_id3(mut tag: Id3v2Tag, edits: &[FieldEdit]) -> Id3v2Tag {
         }
     }
     tag.retain(|f| !touched(f.id_str()));
+    let mut alone = false;
     let part = split_edit(part, |g| {
         edits.iter().for_each(|e| apply(g, e));
-        // TRCK and TPOS hold "number/total": clearing the number alone would leave "0/total",
-        // read back as number 0. A total the user set (with no number) is kept as written.
+        // TRCK and TPOS hold "number/total", so a total cannot stand alone: it would be written
+        // "0/total" and read back as number 0. Clearing the number clears the total (the form
+        // shows it); setting a total with no number is refused (the form refuses it first).
         let has = |f: fn(&FieldEdit) -> bool| edits.iter().any(f);
         if has(|e| matches!(e, FieldEdit::TrackNo(None)))
             && !has(|e| matches!(e, FieldEdit::TrackTotal(_)))
@@ -317,11 +321,18 @@ fn edit_id3(mut tag: Id3v2Tag, edits: &[FieldEdit]) -> Id3v2Tag {
         {
             g.remove_key(ItemKey::DiscTotal);
         }
+        alone = (has(|e| matches!(e, FieldEdit::TrackTotal(Some(_))))
+            && g.get(ItemKey::TrackNumber).is_none())
+            || (has(|e| matches!(e, FieldEdit::DiscTotal(Some(_))))
+                && g.get(ItemKey::DiscNumber).is_none());
     });
+    if alone {
+        return Err(WriteError::TotalWithoutNumber);
+    }
     for f in part {
         drop(tag.insert(f));
     }
-    tag
+    Ok(tag)
 }
 
 /// Vorbis keys per field. The first is written; all are cleared, since lofty reads each as the field.
@@ -507,7 +518,7 @@ pub fn save(path: &Path, edits: &[FieldEdit], safe: bool) -> Result<Previous, Wr
     let edited = previous
         .clone()
         .unwrap_or_else(|| PrimaryTag::empty(tag_type))
-        .edit(edits);
+        .edit(edits)?;
     file.set_primary(edited)?;
     write_file(path, safe, |p| file.save(p, opts))?;
     Ok(Previous {
