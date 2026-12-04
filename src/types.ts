@@ -51,7 +51,7 @@ export interface ImportSummary {
 }
 
 export interface AppError {
-  kind: "Busy" | "Stale" | "Conflicts" | "PreviewOutdated" | "Task";
+  kind: "Busy" | "Stale" | "Conflicts" | "PreviewOutdated" | "Task" | "Settings";
   message: string;
 }
 

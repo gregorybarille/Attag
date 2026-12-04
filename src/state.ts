@@ -7,7 +7,7 @@ import type {
 import { COLUMN_BY_ID, DEFAULT_VISIBLE, type Column, type ColumnId } from "./lib/columns";
 import { DEFAULT_SETTINGS, MAX_WIDTH, MIN_WIDTH, parseSettings, type Preset, type Settings, type Theme } from "./lib/settings";
 import {
-  applyChanges, forgetRows, sameValue, makeChanges, record, redoStep, revertChanges, undoStep,
+  applyChanges, clearedTotals, forgetRows, sameValue, makeChanges, record, redoStep, revertChanges, undoStep,
   type Change, type Field, type History, type Pending, type Value,
 } from "./lib/edits";
 import { NO_QUICK_FILTERS, filterRows, quickFilter, type QuickFilters } from "./lib/filter";
@@ -287,7 +287,7 @@ export function createAppState() {
           if ("errors" in e) for (const f of e.errors) failures.push({ path: f.path, message: f.reason });
           if ("results" in e) {
             for (const r of e.results) {
-              if (r.error) failures.push({ path: r.track?.path ?? byId().get(r.id)?.path ?? `row ${r.id}`, message: r.error.message });
+              if (r.error) failures.push({ path: r.track?.path ?? byId().get(r.id)?.path ?? "A file no longer in the list", message: r.error.message });
             }
           }
           onBatch(e as Extract<E, { kind: "batch" }>);
@@ -466,7 +466,9 @@ export function createAppState() {
     const all = byId();
     step([...values].flatMap(([id, fields]) => {
       const t = all.get(id);
-      return t ? Object.entries(fields).flatMap(([f, v]) => makeChanges([t], pending, f as Field, v as Value)) : [];
+      return t
+        ? [...Object.entries(fields).flatMap(([f, v]) => makeChanges([t], pending, f as Field, v as Value)), ...clearedTotals([t], pending, fields)]
+        : [];
     }));
   }
 
@@ -602,11 +604,7 @@ export function createAppState() {
     edit(ids: readonly TrackId[], values: Partial<Record<Field, Value>>) {
       if (writing) return;
       const rows = ids.map((id) => byId().get(id)).filter((t): t is Track => !!t);
-      step(Object.entries(values).flatMap(([f, v]) => makeChanges(rows, pending, f as Field, v as Value)));
-    },
-    /** Sets a value per row as one undo step (Power Rename on a tag field). */
-    editEach(field: Field, values: ReadonlyMap<TrackId, Value>) {
-      editRows(new Map([...values].map(([id, v]) => [id, { [field]: v }])));
+      step([...Object.entries(values).flatMap(([f, v]) => makeChanges(rows, pending, f as Field, v as Value)), ...clearedTotals(rows, pending, values)]);
     },
     editRows,
     editsOf,

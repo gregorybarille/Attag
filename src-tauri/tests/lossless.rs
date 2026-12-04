@@ -232,3 +232,130 @@ fn a_flac_with_an_odd_picture_block_can_still_be_edited() {
     write::save(&p, &[FieldEdit::Title(Some("New".into()))], false).unwrap();
     assert_eq!(read_track(&p).unwrap().title.as_deref(), Some("New"));
 }
+
+#[test]
+fn vorbis_number_and_total_stored_together_edit_separately() {
+    let dir = TempDir::new();
+    let p = dir.copy("sample.flac", "x.flac");
+    let mut f = FlacFile::read_from(&mut File::open(&p).unwrap(), raw()).unwrap();
+    let vc = f.vorbis_comments_mut().unwrap();
+    for k in [
+        "TRACKNUMBER",
+        "DISCNUMBER",
+        "TRACKTOTAL",
+        "DISCTOTAL",
+        "TOTALTRACKS",
+        "TOTALDISCS",
+    ] {
+        drop(vc.remove(k));
+    }
+    vc.push("TRACKNUMBER".into(), "3/12".into());
+    vc.push("DISCNUMBER".into(), "1/2".into());
+    f.save_to_path(&p, WriteOptions::default()).unwrap();
+    let t = read_track(&p).unwrap();
+    assert_eq!(
+        (t.track_no, t.track_total, t.disc_no, t.disc_total),
+        (Some(3), Some(12), Some(1), Some(2))
+    );
+
+    // A new number keeps the total.
+    write::save(
+        &p,
+        &[FieldEdit::TrackNo(Some(4)), FieldEdit::DiscNo(Some(2))],
+        false,
+    )
+    .unwrap();
+    let t = read_track(&p).unwrap();
+    assert_eq!(
+        (t.track_no, t.track_total, t.disc_no, t.disc_total),
+        (Some(4), Some(12), Some(2), Some(2))
+    );
+
+    // A new total shows, and a cleared total stays cleared.
+    let p2 = dir.copy("sample.flac", "y.flac");
+    std::fs::copy(&p, &p2).unwrap();
+    let mut f = FlacFile::read_from(&mut File::open(&p2).unwrap(), raw()).unwrap();
+    let vc = f.vorbis_comments_mut().unwrap();
+    for k in ["TRACKNUMBER", "TRACKTOTAL"] {
+        drop(vc.remove(k));
+    }
+    vc.push("TRACKNUMBER".into(), "3/12".into());
+    f.save_to_path(&p2, WriteOptions::default()).unwrap();
+    write::save(&p2, &[FieldEdit::TrackTotal(Some(7))], false).unwrap();
+    let t = read_track(&p2).unwrap();
+    assert_eq!((t.track_no, t.track_total), (Some(3), Some(7)));
+    write::save(&p2, &[FieldEdit::TrackTotal(None)], false).unwrap();
+    let t = read_track(&p2).unwrap();
+    assert_eq!((t.track_no, t.track_total), (Some(3), None));
+}
+
+#[test]
+fn clearing_an_id3_number_does_not_leave_a_zero() {
+    let dir = TempDir::new();
+    for (fixture, name) in [
+        ("sample.mp3", "x.mp3"),
+        ("sample.wav", "x.wav"),
+        ("sample.aiff", "x.aiff"),
+    ] {
+        let p = dir.copy(fixture, name);
+        write::save(
+            &p,
+            &[
+                FieldEdit::TrackNo(Some(3)),
+                FieldEdit::TrackTotal(Some(12)),
+                FieldEdit::DiscNo(Some(1)),
+                FieldEdit::DiscTotal(Some(2)),
+            ],
+            false,
+        )
+        .unwrap();
+        write::save(
+            &p,
+            &[FieldEdit::TrackNo(None), FieldEdit::DiscNo(None)],
+            false,
+        )
+        .unwrap();
+        let t = read_track(&p).unwrap();
+        assert_eq!((t.track_no, t.disc_no), (None, None), "{name}");
+    }
+}
+
+#[test]
+fn an_id3_total_without_a_number_is_refused() {
+    let dir = TempDir::new();
+    for (fixture, name) in [
+        ("sample.mp3", "x.mp3"),
+        ("sample.wav", "x.wav"),
+        ("sample.aiff", "x.aiff"),
+    ] {
+        let p = dir.copy(fixture, name);
+        write::save(
+            &p,
+            &[FieldEdit::TrackNo(None), FieldEdit::DiscNo(None)],
+            false,
+        )
+        .unwrap();
+        let before = std::fs::read(&p).unwrap();
+        // "0/12" would read back as track 0: refused, the file is untouched.
+        for edit in [
+            FieldEdit::TrackTotal(Some(12)),
+            FieldEdit::DiscTotal(Some(2)),
+        ] {
+            let err = write::save(&p, &[edit], false).unwrap_err();
+            assert!(
+                matches!(err, write::WriteError::TotalWithoutNumber),
+                "{name}: {err}"
+            );
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), before, "{name}");
+        // With its number in the same save, a total is written.
+        write::save(
+            &p,
+            &[FieldEdit::TrackNo(Some(3)), FieldEdit::TrackTotal(Some(12))],
+            false,
+        )
+        .unwrap();
+        let t = read_track(&p).unwrap();
+        assert_eq!((t.track_no, t.track_total), (Some(3), Some(12)), "{name}");
+    }
+}

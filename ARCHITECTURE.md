@@ -107,7 +107,9 @@ values that were sent, so an edit made meanwhile stays pending.
    row per name), walks it with walkdir (`follow_links(false)`), skips hidden
    entries (an explicitly opened hidden folder is allowed) and unsupported
    extensions, and drops paths already in the session or repeated in the
-   input. A dropped symlink is not followed and is reported as an error.
+   input. The session's paths are built from its rows when an import asks
+   (no separate set to keep in step, which a chain rename such as a -> b,
+   b -> c used to break, adding a duplicate row on the next import). A dropped symlink is not followed and is reported as an error.
 3. `import::run` reads chunks of 256 files with rayon. Each file goes through
    `read::read_track`: `Probe::open` + `guess_file_type` (content first,
    extension as fallback), then the primary tag for the format.
@@ -131,7 +133,10 @@ values that were sent, so an edit made meanwhile stays pending.
      `DISCNUMBER=1/2`, merge v2.3 dates or drop MP4 `gnre`). For FLAC the
      stored comment count is compared with what lofty read: a tag with items
      it skipped (bad UTF-8, no `=`) is refused rather than saved without them
-     (Ogg and Opus are not checked yet). Strict parsing is not used: it also
+     (Ogg and Opus are not checked yet). A Vorbis number stored with its
+     total (`TRACKNUMBER=3/12`) is split into `TRACKNUMBER` and `TRACKTOTAL`
+     only when the number or the total is edited, so the other one survives;
+     any other edit keeps `3/12` as written. Strict parsing is not used: it also
      refuses files whose only fault is elsewhere (an odd picture block);
      takes the primary tag out as its concrete type (`Id3v2Tag`,
      `VorbisComments`, `Ilst`), or an empty one of the format's default type;
@@ -161,7 +166,11 @@ values that were sent, so an edit made meanwhile stays pending.
    minus picture data (APIC frames, the covr atom or Vorbis pictures, removed
    through the concrete type), and the size and time after the write.
    Every write attempt is appended to `writes.log` in the app log folder
-   (`<unix ms> save|undo ok|<error kind> <path> [message]`).
+   (`<unix ms> save|undo ok|<error kind> <path> [message]`). Paths and
+   messages have newlines, carriage returns and tabs replaced, so a line is one write. At
+   startup a log over 10 MB is renamed to `writes.log.1` (replacing the
+   previous one). A failed undo (of a save, a cover or a rename) of a file no longer in the
+   list puts its path in the message, since the frontend has no row to name it by.
 5. Undo takes the newest operation, skips files whose size or time changed
    since (`ChangedOnDisk`), and puts the previous tag back with the file's
    current pictures (a save never changes pictures, so the journal does not
@@ -192,7 +201,9 @@ values that were sent, so an edit made meanwhile stays pending.
   (`Cache-Control: max-age=31536000, immutable`); a `thumb` request whose
   hash no longer matches the file's picture gets a 404, never the new image.
 - **Thumbnails** are made on first request and cached in
-  `<app cache>/thumbs/<hash>-<size>.jpg`, never at import. At most 4 image
+  `<app cache>/thumbs/<hash>-<size>.jpg`, never at import; at startup a
+  background thread deletes thumbnails older than 90 days (made again on
+  demand) and download-cache entries past their 30 days. At most 4 image
   requests are decoded at once (a tokio semaphore). The table gives a
   thumbnail it has not shown before its URL only once scrolling has paused
   for 150 ms, so a fast scroll requests nothing; seen thumbnails come from the
@@ -212,7 +223,10 @@ values that were sent, so an edit made meanwhile stays pending.
   status (200 or 404) for 30 days, so a repeated search makes no request
   (`SearchSummary.requests` counts the real ones; the panel shows it).
   Timeout 20 s; a body over 25 MB is refused as it streams in, with or
-  without a length header. Cache files are written atomically and read and
+  without a length header. A chosen image file is refused over 50 MB before
+  it is read. One release whose cover request fails (a timeout, a server
+  error) does not drop the covers already found for the album; only an
+  album with no cover and a failure reports the failure. Cache files are written atomically and read and
   written on blocking threads. The rate limiters live in the app state, so a
   search started right after another still waits its turn.
 - **Decoding**: images over 10,000 px on a side are refused before decoding
@@ -365,7 +379,7 @@ values that were sent, so an edit made meanwhile stays pending.
   that session, so the file is never replaced. A change made less than 300 ms before quitting is lost.
 - **Window**: Rust saves size and position (logical pixels) when the window
   is asked to close and when the app quits (`RunEvent::ExitRequested` and
-  `RunEvent::Exit`; Cmd+Q sends no close request), and restores them in `setup` before showing the
+  `RunEvent::Exit`), and restores them in `setup` before showing the
   window (it starts hidden, so it does not jump). `settings::fit` keeps a
   saved position only if it is still on a screen (else the window is
   centred), no bigger than that screen, moved up if it would run off the
@@ -421,7 +435,13 @@ trimming or list re-splitting of stored values).
 `runTask` in `state.ts` runs every streaming command: busy flag, progress,
 summary message, and a queue for files dropped during a task. Clearing the
 list or removing rows with unsaved edits asks first, and so does closing the
-window (`onCloseRequested`).
+window (`onCloseRequested`): first an open cell editor is committed (blur),
+then it asks if files are being written (quitting can leave one
+half-written) or edits are unsaved. **Quit (Cmd+Q)** is Attag's own menu item (macOS
+only; as with Tauri's default, Linux windows get no menu bar, whose Undo item
+would take Ctrl+Z from the app), in place of Tauri's default one: the standard item makes macOS terminate the
+app with no close request, so the question was skipped. Attag's item closes
+the window, which asks first; the app quits when the window is gone.
 
 ## Table
 
@@ -451,7 +471,8 @@ window (`onCloseRequested`).
 - Keyboard: headers are focusable; Enter or Space sorts, Alt+←/→ resizes by
   16 px, Alt+Shift+←/→ moves the column (focus follows it). On the grid,
   Space adds or removes the cursor row from the selection, Home and End jump,
-  Shift+Enter opens the cursor row's cover. Thumbnails are out of the Tab
+  Shift+Enter opens the cursor row's cover (a dialog that takes focus, keeps
+  Tab on its close button and gives focus back on close). Thumbnails are out of the Tab
   order. `?` or Cmd/Ctrl+/ shows the shortcut overlay, which takes focus and
   gives it back on close; while it is open Tab stays on its close button and
   global shortcuts are ignored. A mouse click on a header leaves the focus on
@@ -467,7 +488,9 @@ window (`onCloseRequested`).
   across editable columns, wrapping rows. Invalid text shows a message under
   the cell and cannot be committed; clicking away keeps valid text and drops
   invalid text. Editable columns name their field (`Column.field`); Year
-  edits the full date.
+  edits the full date. An editor whose row scrolls out of view (and so is
+  removed) commits its text the same way, unless its row is gone (cleared
+  or removed), where there is nothing to edit.
 - Each row starts with a status dot and a tick box (a fixed lead cell, not a
   column in the Columns menu). Dot: faint grey as opened, blue while a cell
   of the row is being edited, orange with unsaved edits, green once written
@@ -516,7 +539,15 @@ window (`onCloseRequested`).
   stores do not react.
 - **Track and disc totals**: ID3v2 (`TRCK`, `TPOS`) and MP4 (`trkn`, `disk`)
   store the number and the total in one frame. A total without a number is
-  written by lofty as `0/total` and reads back as number 0.
+  written by lofty as `0/total` and reads back as number 0, so for MP3, WAV and
+  AIFF a total cannot stand alone. **Decision (owner, 2026-12-04):** clearing
+  the number clears the total too, as a visible pending edit (one undo step),
+  and the cell editor and batch panel say so under the field; a total set on
+  a file with no number is refused under the field (`checkTotals` in
+  `lib/edits.ts`), and Rust refuses it too (`WriteError::TotalWithoutNumber`)
+  rather than write `0/total`. MP4 reads `0` back as no number and keeps the
+  total; FLAC and Ogg store it separately. A number typed as 0 is a number:
+  `0/12` stays possible on purpose.
 - **ID3v2 frame order** after a write is not stable between two identical
   writes (lofty); the order has no meaning in ID3v2. Tests compare tags as
   frame lists sorted by key (stable, so the order of values within one key

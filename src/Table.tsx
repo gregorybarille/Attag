@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled, useContext } from "solid-js";
-import { current, displayValue, parseValue } from "./lib/edits";
+import { checkTotals, current, displayValue, parseValue } from "./lib/edits";
 import { AppContext } from "./state";
 import { COLUMNS, type Column, type ColumnId } from "./lib/columns";
 import { visibleRange } from "./lib/virtual";
@@ -300,14 +300,27 @@ export function Table() {
     // Starts from the cell's current value; the row's edits do not change while its editor is open.
     const [draft, setDraft] = createSignal(() => displayValue(current(props.track, app.pending, field())));
     const parsed = createMemo(() => parseValue(field(), draft()));
+    // A total MP3, WAV and AIFF cannot store (no number) is refused; clearing a number notes its total goes too.
+    const totals = createMemo(() => {
+      const p = parsed();
+      return "error" in p ? null : checkTotals([props.track], app.pending, { [field()]: p.value });
+    });
     const error = () => {
       const p = parsed();
-      return "error" in p ? p.error : null;
+      return "error" in p ? p.error : (totals()?.errors[field()] ?? null);
     };
+    const note = () => totals()?.notes[field()];
     onSettled(() => {
       initial = input.value;
       input.focus();
       input.select();
+      // A row that scrolls out of view is removed with no blur: commit as a blur would, and close.
+      return () => {
+        if (closed) return;
+        commit();
+        const e = app.editing();
+        if (e?.id === props.track.id && e.column === props.column.id) app.setEditing(null);
+      };
     });
     const commit = () => {
       if (draft() === initial) {
@@ -315,7 +328,7 @@ export function Table() {
         return true;
       }
       const p = parsed();
-      if ("error" in p) return false;
+      if ("error" in p || error()) return false;
       closed = true;
       app.edit([props.track.id], { [field()]: p.value });
       return true;
@@ -364,6 +377,11 @@ export function Table() {
         <Show when={error()}>
           <div role="alert" class="absolute top-full left-0 z-20 mt-1 w-max max-w-72 rounded-md border border-destructive/60 bg-popover px-2 py-1 text-xs whitespace-normal text-destructive shadow-lg">
             {error()}
+          </div>
+        </Show>
+        <Show when={!error() && note()}>
+          <div role="status" class="absolute top-full left-0 z-20 mt-1 w-max max-w-72 rounded-md border bg-popover px-2 py-1 text-xs whitespace-normal text-muted-foreground shadow-lg">
+            {note()}
           </div>
         </Show>
       </div>

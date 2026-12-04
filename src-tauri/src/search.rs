@@ -97,7 +97,7 @@ fn interval_for(host: &str) -> Duration {
 }
 
 /// Cached responses are fetched again after this long.
-const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
+pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Larger responses are refused.
 const MAX_BODY: u64 = 25 * 1024 * 1024;
 
@@ -373,13 +373,20 @@ async fn find(
 ) -> Result<Vec<Candidate>, String> {
     let (_, body) = http.get(&musicbrainz_url(&g.artist, &g.album)).await?;
     let mut found = Vec::new();
+    let mut failure = None;
     for id in parse_musicbrainz(&body.unwrap_or_default()) {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let caa = format!("https://coverartarchive.org/release-group/{id}");
-        let (_, Some(json)) = http.get(&caa).await? else {
-            continue;
+        // One release that fails (a timeout, a server error) does not drop the covers already found.
+        let json = match http.get(&caa).await {
+            Ok((_, Some(json))) => json,
+            Ok((_, None)) => continue,
+            Err(e) => {
+                failure = Some(e);
+                continue;
+            }
         };
         // One image that fails does not hide the others.
         if let Ok(Some(c)) = download(http, &parse_caa(&json, max_dim), "MusicBrainz").await
@@ -388,7 +395,11 @@ async fn find(
             found.push(c);
         }
     }
-    Ok(found)
+    // Nothing found because of failures is a failure, not "no cover".
+    match failure {
+        Some(e) if found.is_empty() => Err(e),
+        _ => Ok(found),
+    }
 }
 
 /// Searches each group in turn. Cancellation is checked between requests.

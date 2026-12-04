@@ -1080,3 +1080,55 @@ fn preview_sends_only_rows_that_change_or_have_an_issue() {
     );
     assert!(p.conflicts > 0 && !p.rows.is_empty());
 }
+
+#[test]
+fn a_chain_rename_keeps_every_file_known_so_reopening_adds_no_rows() {
+    // x -> xx and xx -> xxx: the second file moves onto the first one's old name's successor,
+    // and the first one lands where the second one was.
+    let (dir, session, tracks) = setup(&[("sample.mp3", "x.mp3"), ("sample.mp3", "xx.mp3")]);
+    let mut r = rule(Target::FileName, Mode::ReplaceRegex, "^x", "xx");
+    r.regex = true;
+    apply(&session, &r, &tracks);
+    assert_eq!(listing(&dir), vec!["xx.mp3", "xxx.mp3"]);
+    // Reopening the folder: both files are already in the list.
+    let summary = attag_lib::import::run(
+        &session,
+        &[dir.path().to_path_buf()],
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(summary.imported, 0, "no duplicate rows");
+}
+
+#[test]
+fn a_failed_rename_undo_of_a_row_no_longer_listed_names_its_file() {
+    let (dir, session, tracks) = setup(&[("sample.mp3", "a.mp3")]);
+    apply(
+        &session,
+        &rule(Target::FileName, Mode::ReplaceRegex, "^(.)$", "${1}2"),
+        &tracks,
+    );
+    let p = dir.path().join("a2.mp3");
+    let mut bytes = std::fs::read(&p).unwrap();
+    bytes.push(0);
+    std::fs::write(&p, bytes).unwrap();
+    // The list is cleared: the file has no row, so the frontend cannot look its path up.
+    lock(&session).clear();
+    let op = lock(&session).history()[0].id;
+    let mut events = Vec::new();
+    save::undo(&session, op, false, &WriteLog::disabled(), |e| {
+        events.push(e)
+    })
+    .unwrap();
+    let failed: Vec<_> = events
+        .into_iter()
+        .flat_map(|e| match e {
+            attag_lib::model::TaskEvent::Batch { results, .. } => results,
+            _ => vec![],
+        })
+        .filter(|r| r.error.is_some())
+        .collect();
+    assert_eq!(failed[0].id, 0);
+    let message = &failed[0].error.as_ref().unwrap().message;
+    assert!(message.contains(p.to_str().unwrap()), "{message}");
+}

@@ -242,16 +242,19 @@ function GroupCard(props: {
   );
 }
 
+/** Asks Rust for a row's cover dimensions, format and size; returns the cleanup that ignores a late answer. */
+function loadInfo(id: TrackId, set: (i: ImageInfo | null) => void): () => void {
+  let live = true;
+  void invoke<ImageInfo | null>("cover_info", { id })
+    .then((i) => live && set(i))
+    .catch(() => {});
+  return () => void (live = false);
+}
+
 /** The cover a file already has, with its dimensions. */
 function Current(props: { id: TrackId; hash: string }) {
   const [info, setInfo] = createSignal<ImageInfo | null>(null);
-  onSettled(() => {
-    let live = true;
-    void invoke<ImageInfo | null>("cover_info", { id: props.id })
-      .then((i) => live && setInfo(i))
-      .catch(() => {});
-    return () => void (live = false);
-  });
+  onSettled(() => loadInfo(props.id, setInfo));
   return (
     <figure class="w-24 text-[11px]">
       <img src={coverUrl(`thumb/${props.id}/${props.hash}/192`)} alt="Current cover" class="aspect-square w-full rounded-sm bg-muted object-cover" />
@@ -265,16 +268,33 @@ export function CoverPreview(props: { id: TrackId }) {
   const app = useContext(AppContext);
   const track = () => app.byId().get(props.id);
   const [info, setInfo] = createSignal<ImageInfo | null>(null);
+  let close!: HTMLButtonElement;
   onSettled(() => {
-    let live = true;
-    void invoke<ImageInfo | null>("cover_info", { id: props.id })
-      .then((i) => live && setInfo(i))
-      .catch(() => {});
-    return () => void (live = false);
+    const stop = loadInfo(props.id, setInfo);
+    // A modal dialog takes the keyboard, so keys do not reach the table behind it, and gives it back.
+    const before = document.activeElement as HTMLElement | null;
+    close.focus();
+    return () => {
+      stop();
+      before?.focus();
+    };
   });
   return (
     <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-8" onClick={() => app.setCoverPreview(null)}>
-      <figure role="dialog" aria-modal="true" aria-label="Cover" class="flex max-h-full flex-col overflow-hidden rounded-lg border bg-card shadow-xl" onClick={(e) => e.stopPropagation()}>
+      <figure
+        role="dialog"
+        aria-modal="true"
+        aria-label="Cover"
+        class="flex max-h-full flex-col overflow-hidden rounded-lg border bg-card shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          // The close button is the only control: Tab stays on it rather than leaving the dialog.
+          if (e.key === "Tab") {
+            e.preventDefault();
+            close.focus();
+          }
+        }}
+      >
         <Show when={track()?.cover_hash}>
           {(h) => <img src={coverUrl(`full/${props.id}/${h()}`)} alt="Cover" class="max-h-[70vh] max-w-[70vw] min-h-48 min-w-48 bg-muted object-contain" />}
         </Show>
@@ -283,7 +303,13 @@ export function CoverPreview(props: { id: TrackId }) {
           <span class="tabular-nums text-muted-foreground">
             {info() ? `${dims(info()!)} · ${info()!.format} · ${formatBytes(info()!.bytes)}` : "…"}
           </span>
-          <button class="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Close" data-tip="Close (Esc)" onClick={() => app.setCoverPreview(null)}>
+          <button
+            ref={close}
+            class="rounded p-1 text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/60"
+            aria-label="Close"
+            data-tip="Close (Esc)"
+            onClick={() => app.setCoverPreview(null)}
+          >
             <Icon name="x" />
           </button>
         </figcaption>
